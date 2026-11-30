@@ -25,11 +25,44 @@ export function thresholdSummary(minAqi: number): string {
   return ALERT_THRESHOLDS.filter((t) => t >= minAqi).join("/");
 }
 
-// Parses /threshold's argument: one of the boundary numbers, or "all".
-export function parseThreshold(arg: string | undefined): number | null {
-  if (!arg) return null;
-  const a = arg.trim().toLowerCase();
-  if (a === "all") return ALERT_THRESHOLDS[0];
+// Category names (and common shorthands) -> the boundary where that category
+// begins, i.e. "tell me when air quality reaches X or worse". Level k begins
+// at the boundary AQI_LEVELS[k-1].threshold: Moderate 50, USG 100, Unhealthy
+// 150, Very Unhealthy 200, Hazardous 300.
+const NAMED_THRESHOLDS: Record<string, number> = {
+  all: 50,
+  everything: 50,
+  moderate: 50,
+  "unhealthy for sensitive groups": 100,
+  "unhealthy for sensitive": 100,
+  "sensitive groups": 100,
+  sensitive: 100,
+  usg: 100,
+  unhealthy: 150,
+  "very unhealthy": 200,
+  hazardous: 300,
+};
+
+// Parses /threshold's argument: a category name ("unhealthy", "very
+// unhealthy", "sensitive", "all", ...) or one of the boundary numbers.
+// Tolerates case, extra spaces, punctuation and "or worse"/"and above"/"+".
+export function parseThreshold(input: string | undefined): number | null {
+  if (!input) return null;
+  const a = input
+    .toLowerCase()
+    .replace(/\+/g, " ")
+    .replace(/\b(and|or)\s+(worse|above|higher|up)\b/g, " ")
+    .replace(/[^a-z0-9 ]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (a in NAMED_THRESHOLDS) return NAMED_THRESHOLDS[a];
   const n = Number(a);
-  return ALERT_THRESHOLDS.includes(n) ? n : null;
+  return a !== "" && ALERT_THRESHOLDS.includes(n) ? n : null;
+}
+
+// "Unhealthy or worse (AQI 150+)" / "every level change (50/100/150/200/300)"
+export function describeThreshold(minAqi: number): string {
+  if (minAqi <= ALERT_THRESHOLDS[0]) return `every level change (${thresholdSummary(ALERT_THRESHOLDS[0])})`;
+  const idx = AQI_LEVELS.findIndex((l) => l.threshold === minAqi);
+  return `${AQI_LEVELS[idx + 1].name} or worse (AQI ${minAqi}+)`;
 }

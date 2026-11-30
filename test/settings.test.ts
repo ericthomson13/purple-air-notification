@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { alertWanted, highestCrossedThreshold, parseThreshold, thresholdSummary } from "../src/settings";
+import { alertWanted, describeThreshold, highestCrossedThreshold, parseThreshold, thresholdSummary } from "../src/settings";
 
 // Level indexes: 0 Good, 1 Moderate, 2 USG, 3 Unhealthy, 4 Very Unhealthy, 5 Hazardous
 describe("highestCrossedThreshold", () => {
@@ -42,12 +42,45 @@ describe("parseThreshold / thresholdSummary", () => {
     expect(parseThreshold("ALL")).toBe(50);
     expect(parseThreshold("300")).toBe(300);
   });
+  it("accepts category names meaning 'that level or worse'", () => {
+    const cases: Array<[string, number]> = [
+      ["moderate", 50],
+      ["sensitive", 100],
+      ["USG", 100],
+      ["Unhealthy for Sensitive Groups", 100],
+      ["unhealthy", 150],
+      ["Unhealthy", 150],
+      ["very unhealthy", 200],
+      ["  VERY   unhealthy ", 200],
+      ["hazardous", 300],
+      ["everything", 50],
+    ];
+    for (const [input, expected] of cases) expect(parseThreshold(input), input).toBe(expected);
+  });
+  it("tolerates 'or worse' / 'and above' / '+' / punctuation", () => {
+    for (const input of ["unhealthy or worse", "unhealthy and above", "unhealthy+", "unhealthy!", "150+"]) {
+      expect(parseThreshold(input), input).toBe(150);
+    }
+  });
+  it("keeps 'unhealthy' and 'very unhealthy' distinct", () => {
+    expect(parseThreshold("unhealthy")).not.toBe(parseThreshold("very unhealthy"));
+  });
   it("rejects anything else", () => {
-    for (const bad of [undefined, "", "75", "unhealthy", "-1", "500"]) expect(parseThreshold(bad)).toBeNull();
+    for (const bad of [undefined, "", "75", "-1", "500", "good", "very", "kinda bad"]) expect(parseThreshold(bad), String(bad)).toBeNull();
   });
   it("lists the boundaries a threshold covers", () => {
     expect(thresholdSummary(50)).toBe("50/100/150/200/300");
     expect(thresholdSummary(150)).toBe("150/200/300");
     expect(thresholdSummary(300)).toBe("300");
+  });
+});
+
+describe("describeThreshold", () => {
+  it("names the category a boundary leads into", () => {
+    expect(describeThreshold(50)).toBe("every level change (50/100/150/200/300)");
+    expect(describeThreshold(100)).toBe("Unhealthy for Sensitive Groups or worse (AQI 100+)");
+    expect(describeThreshold(150)).toBe("Unhealthy or worse (AQI 150+)");
+    expect(describeThreshold(200)).toBe("Very Unhealthy or worse (AQI 200+)");
+    expect(describeThreshold(300)).toBe("Hazardous or worse (AQI 300+)");
   });
 });

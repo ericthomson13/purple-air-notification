@@ -8,6 +8,7 @@ import {
   getAppState,
   getChatSettings,
   getLocationBySlug,
+  setAppState,
   setChatAnnouncements,
   setChatMinAqi,
   updateLocationReading,
@@ -930,18 +931,37 @@ describe("per-user alert settings commands", () => {
     const { fn } = installMockFetch();
     await handleTelegramUpdate(updateFor(901, "/threshold"), testEnv());
     const [reply] = telegramMessagesTo(fn, 901);
-    expect(reply).toContain("every boundary (50/100/150/200/300)");
-    expect(reply).toContain("/threshold 150");
+    expect(reply).toContain("every level change (50/100/150/200/300)");
+    expect(reply).toContain("/threshold unhealthy");
+    expect(reply).toContain("less noise");
   });
 
   it("/threshold <n> saves it for the chat and confirms", async () => {
     const { fn } = installMockFetch();
     await handleTelegramUpdate(updateFor(902, "/threshold 150"), testEnv());
-    expect(telegramMessagesTo(fn, 902)[0]).toContain("150/200/300");
+    expect(telegramMessagesTo(fn, 902)[0]).toContain("Unhealthy or worse (AQI 150+)");
     expect((await getChatSettings(env.DB, 902)).min_aqi).toBe(150);
 
     await handleTelegramUpdate(updateFor(902, "/threshold all"), testEnv());
     expect((await getChatSettings(env.DB, 902)).min_aqi).toBe(50);
+  });
+
+  it("/threshold accepts plain-text category names, including multi-word ones", async () => {
+    const { fn } = installMockFetch();
+    const cases: Array<[string, number]> = [
+      ["/threshold unhealthy", 150],
+      ["/threshold Very Unhealthy", 200],
+      ["/threshold sensitive", 100],
+      ["/threshold Unhealthy for Sensitive Groups", 100],
+      ["/threshold hazardous", 300],
+      ["/threshold unhealthy or worse", 150],
+      ["/threshold all", 50],
+    ];
+    for (const [text, expected] of cases) {
+      await handleTelegramUpdate(updateFor(910, text), testEnv());
+      expect((await getChatSettings(env.DB, 910)).min_aqi, text).toBe(expected);
+    }
+    expect(telegramMessagesTo(fn, 910)).toHaveLength(cases.length);
   });
 
   it("/threshold rejects values that aren't a boundary and leaves the setting alone", async () => {
@@ -973,7 +993,7 @@ describe("per-user alert settings commands", () => {
     await handleTelegramUpdate(updateFor(905, "/settings"), testEnv());
 
     const reply = telegramMessagesTo(fn, 905)[0];
-    expect(reply).toContain("Alert threshold: 100/150/200/300 only");
+    expect(reply).toContain("Alert threshold: Unhealthy for Sensitive Groups or worse (AQI 100+)");
     expect(reply).toContain("announcements: off");
     expect(reply).toContain("Subscriptions (1)");
     expect(reply).toContain("cmd-settings-a-co");
@@ -1048,6 +1068,17 @@ describe("per-user alert settings commands", () => {
       await handleTelegramUpdate(updateFor(1000, "/announce confirm"), adminEnv());
       expect(telegramMessagesTo(fn, 21)).toHaveLength(1);
       expect(telegramMessagesTo(fn, 1000).at(-1)).toContain("Nothing pending");
+    });
+
+    it("/announce with no text re-shows a pending draft (so a staged draft can be reviewed)", async () => {
+      await subscribers([41, 42]);
+      await setAppState(env.DB, "announce_pending", "Staged text");
+      const { fn } = installMockFetch();
+      await handleTelegramUpdate(updateFor(1000, "/announce"), adminEnv());
+      const m = telegramMessagesTo(fn, 1000)[0];
+      expect(m).toContain("Draft ready (2 chat(s)");
+      expect(m).toContain("Staged text");
+      expect(telegramMessagesTo(fn, 41)).toHaveLength(0);
     });
 
     it("/announce cancel discards the draft", async () => {

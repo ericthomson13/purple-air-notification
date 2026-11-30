@@ -5,6 +5,26 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions correspond to `package.json`'s version, bumped via `npm version`
 (see "Versioning & deploy notifications" in the README).
 
+## [1.2.1] - 2026-11-30
+
+### Changed
+
+- `/threshold` now accepts plain-text category names as well as AQI numbers:
+  `all`, `sensitive` (Unhealthy for Sensitive Groups), `unhealthy`,
+  `very unhealthy`, `hazardous` - case-insensitive, tolerant of "or worse" /
+  "and above" / "+" - or `100`/`150`/`200`/`300`. Replies and `/settings` now
+  describe the setting by name ("Unhealthy or worse (AQI 150+)"), and the help
+  text explains it as a way to cut alert noise.
+- `/subscribe` and `/addlocation` now mention `/threshold` for people on the
+  default setting.
+- `/announce` with no text re-shows a pending draft (preview + recipient count).
+
+### Fixed
+
+- The `/threshold` help text described `150` as "Unhealthy for Sensitive
+  Groups and worse". 150 is the boundary into *Unhealthy*; Sensitive Groups
+  begins at 100. (Behavior was always correct - only the wording was wrong.)
+
 ## [1.2.0] - 2026-11-30
 
 ### Added

@@ -28,7 +28,7 @@ import {
   updateLocationReading,
 } from "./db";
 import { geocodeCityState } from "./geocode";
-import { parseThreshold, thresholdSummary } from "./settings";
+import { describeThreshold, parseThreshold, thresholdSummary } from "./settings";
 import {
   checkAndHealErratic,
   checkAndHealFlatline,
@@ -89,7 +89,7 @@ function welcomeMessage(env: Env): string {
     "/unsubscribe &lt;slug&gt; - stop alerts for a location\n" +
     "/status - show your subscriptions and their current AQI\n" +
     "/settings - show your subscriptions and alert settings (instant, no live lookup)\n" +
-    "/threshold &lt;all|100|150|200|300&gt; - only get alerts for bigger changes\n" +
+    "/threshold &lt;level&gt; - fewer alerts: only hear about e.g. unhealthy or worse (or all)\n" +
     "/updates &lt;on|off&gt; - bot news and new-feature announcements\n" +
     "/reportissue &lt;slug&gt; - flag a sensor that seems wrong for a location you're subscribed to\n" +
     docsLine +
@@ -186,7 +186,7 @@ async function subscribeAndDescribeAqi(env: Env, chatId: number, location: Locat
 async function notifyLine(env: Env, chatId: number): Promise<string> {
   const { min_aqi } = await getChatSettings(env.DB, chatId);
   return min_aqi === DEFAULT_MIN_AQI
-    ? "You'll be notified when it crosses 50/100/150/200/300."
+    ? "You'll be notified when it crosses 50/100/150/200/300. Too many alerts? /threshold lets you choose which levels you hear about."
     : `You'll be notified when it crosses ${thresholdSummary(min_aqi)} (your /threshold setting).`;
 }
 
@@ -201,12 +201,13 @@ const ANNOUNCE_CURSOR_KEY = "announce_cursor";
 const ANNOUNCE_BATCH = 40;
 
 const THRESHOLD_HELP =
-  "Alert threshold = the smallest AQI boundary you want to hear about. You're told when air quality crosses that boundary or any higher one, in either direction.\n\n" +
-  "/threshold all - every boundary (50/100/150/200/300), the default\n" +
-  "/threshold 100 - only 100/150/200/300\n" +
-  "/threshold 150 - only 150/200/300 (Unhealthy for Sensitive Groups and worse)\n" +
-  "/threshold 200 - only 200/300\n" +
-  "/threshold 300 - only 300 (Hazardous territory)";
+  "Fewer alerts, less noise: pick the lowest air quality level you care about and you'll only hear about it when AQI reaches that level or anything worse - and when it drops back below. Applies to all your subscriptions.\n\n" +
+  "/threshold all - every level change (the default)\n" +
+  "/threshold sensitive - Unhealthy for Sensitive Groups or worse (AQI 100+)\n" +
+  "/threshold unhealthy - Unhealthy or worse (AQI 150+)\n" +
+  "/threshold very unhealthy - Very Unhealthy or worse (AQI 200+)\n" +
+  "/threshold hazardous - Hazardous only (AQI 300+)\n\n" +
+  "You can use the AQI number instead of a name, e.g. /threshold 150. See your setting anytime with /settings.";
 
 async function handleAnnounce(env: Env, chatId: number, args: string[], rawText: string): Promise<void> {
   const send = (text: string) => sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, text);
@@ -247,6 +248,12 @@ async function handleAnnounce(env: Env, chatId: number, args: string[], rawText:
   // including line breaks and HTML like <b>bold</b>).
   const text = rawText.replace(/^\/announce(@\w+)?\s*/i, "").trim();
   if (!text) {
+    const pending = await getAppState(env.DB, ANNOUNCE_PENDING_KEY);
+    if (pending) {
+      const count = await countAnnouncementChats(env.DB);
+      await send(`📣 Draft ready (${count} chat(s) will receive this):\n\n${pending.value}\n\n/announce confirm to send, /announce cancel to discard.`);
+      return;
+    }
     await send("Usage: /announce &lt;message&gt; - drafts an announcement and shows a preview; then /announce confirm to send, or /announce cancel.");
     return;
   }
@@ -260,10 +267,7 @@ async function describeSettings(env: Env, chatId: number): Promise<string> {
   const settings = await getChatSettings(env.DB, chatId);
   const { results: subs } = await listSubscriptionDetailsForChat(env.DB, chatId);
 
-  const thresholdLine =
-    settings.min_aqi === DEFAULT_MIN_AQI
-      ? "Alert threshold: every boundary (50/100/150/200/300)"
-      : `Alert threshold: ${thresholdSummary(settings.min_aqi)} only`;
+  const thresholdLine = `Alert threshold: ${describeThreshold(settings.min_aqi)}`;
   const subLines = subs.map((s) => {
     if (s.last_aqi === null || s.last_level === null) return `- ${s.name} (<code>${s.slug}</code>): no reading yet`;
     const level = AQI_LEVELS[s.last_level];
@@ -647,13 +651,13 @@ export async function handleTelegramUpdate(update: TelegramUpdate, env: Env): Pr
     case "/threshold": {
       if (args.length === 0) {
         const { min_aqi } = await getChatSettings(env.DB, chatId);
-        const current = min_aqi === DEFAULT_MIN_AQI ? "every boundary (50/100/150/200/300)" : `${thresholdSummary(min_aqi)} only`;
-        await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Your alert threshold: ${current}.\n\n${THRESHOLD_HELP}`);
+        await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Your alert threshold: ${describeThreshold(min_aqi)}.\n\n${THRESHOLD_HELP}`);
         break;
       }
-      const minAqi = parseThreshold(args[0]);
+      const input = args.join(" ");
+      const minAqi = parseThreshold(input);
       if (minAqi === null) {
-        await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, `"${args[0]}" isn't one of the options.\n\n${THRESHOLD_HELP}`);
+        await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, `"${input}" isn't one of the options.\n\n${THRESHOLD_HELP}`);
         break;
       }
       await setChatMinAqi(env.DB, chatId, minAqi);
@@ -661,8 +665,8 @@ export async function handleTelegramUpdate(update: TelegramUpdate, env: Env): Pr
         env.TELEGRAM_BOT_TOKEN,
         chatId,
         minAqi === DEFAULT_MIN_AQI
-          ? "Got it - you'll be alerted at every boundary: 50/100/150/200/300. This applies to all your subscriptions."
-          : `Got it - you'll only be alerted when air quality crosses ${thresholdSummary(minAqi)}, in either direction. This applies to all your subscriptions.`,
+          ? "Got it - you'll be alerted at every level change (50/100/150/200/300). This applies to all your subscriptions. Too many alerts? Try /threshold unhealthy."
+          : `Got it - you'll only be alerted when air quality reaches ${describeThreshold(minAqi)}, and when it drops back below. That means fewer, more relevant alerts. This applies to all your subscriptions. Change it anytime with /threshold.`,
       );
       break;
     }

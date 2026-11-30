@@ -352,10 +352,13 @@ locations you've subscribed to) in one reply.
 - `/settings` - instant readout of your subscriptions (cached AQI, no live
   PurpleAir lookup, so it costs no API points), alert threshold and
   announcement preference. `/status` is the live-refresh version.
-- `/threshold <all|100|150|200|300>` - the smallest AQI boundary you want
-  alerts for. You're told when air quality crosses that boundary *or any
-  higher one*, in either direction (so "150" also tells you when it drops back
-  below 150). Applies to all your subscriptions; default is every boundary.
+- `/threshold <level>` - fewer alerts, less noise: pick the lowest air quality
+  level you care about and you're only alerted when AQI reaches it *or
+  anything worse*, and when it drops back below. Accepts plain-text names -
+  `all`, `sensitive` (Unhealthy for Sensitive Groups, AQI 100+), `unhealthy`
+  (150+), `very unhealthy` (200+), `hazardous` (300+) - or the AQI number
+  (`100`, `150`, `200`, `300`), case-insensitive, with or without "or worse".
+  Applies to all your subscriptions; default is every level change.
 - `/updates <on|off>` - opt in/out of operator announcements (below). AQI
   alerts are unaffected.
 - `/announce <message>` - **admin only** (the chat in `ADMIN_CHAT_ID`; anyone
