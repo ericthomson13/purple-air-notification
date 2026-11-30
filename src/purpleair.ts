@@ -352,7 +352,7 @@ async function fetchReadingWithSensorHealing(
       throw err;
     }
 
-    await updateLocationSensor(db, location.id, replacement.sensorIndex);
+    await updateLocationSensor(db, location.id, replacement.sensorIndex, `unusable: ${err.message}`);
     console.warn(
       `Location ${location.slug}: sensor ${location.sensor_index} was unusable (${err.message}), switched to nearby sensor ${replacement.sensorIndex} (${replacement.name})`,
     );
@@ -406,6 +406,10 @@ export interface NearbySensor {
 // sensor from the wrong town, wide enough to usually find something.
 const SEARCH_BOX_DEGREES = 0.15;
 const MAX_SENSOR_STALE_SECONDS = 60 * 60;
+// PurpleAir's list includes indoor sensors by default; indoor air can read
+// wildly differently from outdoors, so never pick one as a stand-in for (or
+// compare against) a location's outdoor air. location_type 0 = outside.
+const OUTDOOR_ONLY = "&location_type=0";
 
 interface PurpleAirSensorsListResponse {
   fields: string[];
@@ -421,7 +425,8 @@ export async function findNearestSensor(lat: number, lon: number, apiKey: string
   const url =
     `https://api.purpleair.com/v1/sensors?fields=name,latitude,longitude,last_seen,pm2.5_cf_1_a,pm2.5_cf_1_b,humidity,temperature` +
     `&nwlat=${lat + SEARCH_BOX_DEGREES}&nwlng=${lon - SEARCH_BOX_DEGREES}` +
-    `&selat=${lat - SEARCH_BOX_DEGREES}&selng=${lon + SEARCH_BOX_DEGREES}`;
+    `&selat=${lat - SEARCH_BOX_DEGREES}&selng=${lon + SEARCH_BOX_DEGREES}` +
+    OUTDOOR_ONLY;
   const res = await fetch(url, { headers: { "X-API-Key": apiKey } });
 
   if (!res.ok) {
@@ -432,7 +437,7 @@ export async function findNearestSensor(lat: number, lon: number, apiKey: string
   const col = Object.fromEntries(data.fields.map((f, i) => [f, i]));
   const nowSeconds = Math.floor(Date.now() / 1000);
 
-  let best: NearbySensor | null = null;
+  const candidates: Array<NearbySensor & { aqi: number | null }> = [];
   for (const row of data.data) {
     const sensorIndex = row[col.sensor_index] as number;
     if (sensorIndex === excludeSensorIndex) continue;
@@ -454,12 +459,48 @@ export async function findNearestSensor(lat: number, lon: number, apiKey: string
     const sLon = row[col.longitude] as number;
     const distanceDegrees = Math.hypot(sLat - lat, sLon - lon);
 
-    if (!best || distanceDegrees < best.distanceDegrees) {
-      best = { sensorIndex, name: row[col.name] as string, distanceDegrees };
-    }
+    // AQI only computable if the list response carried humidity/temperature.
+    const humidity = row[col.humidity];
+    const temperature = row[col.temperature];
+    const aqi = typeof humidity === "number" && typeof temperature === "number" ? calcAqi((pm25A + pm25B) / 2, humidity, temperature) : null;
+
+    candidates.push({ sensorIndex, name: row[col.name] as string, distanceDegrees, aqi });
   }
 
-  return best;
+  return pickAgreeingCandidate(candidates);
+}
+
+// How many of the nearest candidates are cross-checked against each other,
+// and how many with a computable AQI are needed for the check to apply.
+const CANDIDATE_CROSSCHECK_COUNT = 5;
+const CANDIDATE_CROSSCHECK_MIN = 3;
+// A candidate "agrees" if within this of the nearby median: the larger of a
+// fixed floor (noise at low AQI) and a fraction of the median.
+const CANDIDATE_AGREE_MIN_AQI = 10;
+const CANDIDATE_AGREE_FRACTION = 0.3;
+
+// Nearest candidate that also agrees with its neighbors. One unusual sensor
+// (miscalibrated, sitting by a chimney or a road) can be the *closest* and
+// still wrong, and the swap is unattended and permanent - so when there are
+// enough nearby sensors to compare, require agreement with their median, and
+// skip outliers. With fewer than CANDIDATE_CROSSCHECK_MIN comparable sensors
+// there's nothing to cross-check against; fall back to simply the nearest
+// rather than leave a dead location with no sensor at all.
+function pickAgreeingCandidate(candidates: Array<NearbySensor & { aqi: number | null }>): NearbySensor | null {
+  const nearest = [...candidates].sort((a, b) => a.distanceDegrees - b.distanceDegrees);
+  if (nearest.length === 0) return null;
+
+  const compared = nearest.filter((c) => c.aqi !== null).slice(0, CANDIDATE_CROSSCHECK_COUNT);
+  if (compared.length < CANDIDATE_CROSSCHECK_MIN) {
+    const { sensorIndex, name, distanceDegrees } = nearest[0];
+    return { sensorIndex, name, distanceDegrees };
+  }
+
+  const m = median(compared.map((c) => c.aqi as number));
+  const tolerance = Math.max(CANDIDATE_AGREE_MIN_AQI, CANDIDATE_AGREE_FRACTION * m);
+  const agreeing = compared.find((c) => Math.abs((c.aqi as number) - m) <= tolerance);
+  if (!agreeing) return null;
+  return { sensorIndex: agreeing.sensorIndex, name: agreeing.name, distanceDegrees: agreeing.distanceDegrees };
 }
 
 export interface PeerReading {
@@ -479,7 +520,8 @@ export async function findPeerAqiReadings(lat: number, lon: number, apiKey: stri
   const url =
     `https://api.purpleair.com/v1/sensors?fields=name,latitude,longitude,last_seen,pm2.5_cf_1_a,pm2.5_cf_1_b,humidity,temperature` +
     `&nwlat=${lat + SEARCH_BOX_DEGREES}&nwlng=${lon - SEARCH_BOX_DEGREES}` +
-    `&selat=${lat - SEARCH_BOX_DEGREES}&selng=${lon + SEARCH_BOX_DEGREES}`;
+    `&selat=${lat - SEARCH_BOX_DEGREES}&selng=${lon + SEARCH_BOX_DEGREES}` +
+    OUTDOOR_ONLY;
   const res = await fetch(url, { headers: { "X-API-Key": apiKey } });
 
   if (!res.ok) {
@@ -560,7 +602,7 @@ export async function checkAndHealFlatline(
   }
 
   const swappedTo = peers[0];
-  await updateLocationSensor(db, location.id, swappedTo.sensorIndex);
+  await updateLocationSensor(db, location.id, swappedTo.sensorIndex, "flatlined");
   console.warn(
     `Location ${location.slug}: sensor ${location.sensor_index} looked flatlined (AQI range ${range} over ${recent.length} readings) ` +
       `while ${peers.length} nearby sensors averaged ${peerMedianAqi} - switched to sensor ${swappedTo.sensorIndex} (${swappedTo.name})`,
@@ -661,7 +703,7 @@ export async function checkAndHealErratic(
   }
 
   const swappedTo = stablePeers[0]; // nearest stable peer - candidates was distance-sorted
-  await updateLocationSensor(db, location.id, swappedTo.sensorIndex);
+  await updateLocationSensor(db, location.id, swappedTo.sensorIndex, "erratic");
   console.warn(
     `Location ${location.slug}: sensor ${location.sensor_index} looked erratic (AQI range ${ownRange} over ${recent.length} readings) ` +
       `while ${stablePeers.length} nearby sensors stayed stable - switched to sensor ${swappedTo.sensorIndex} (${swappedTo.name})`,

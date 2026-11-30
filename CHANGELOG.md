@@ -5,6 +5,28 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions correspond to `package.json`'s version, bumped via `npm version`
 (see "Versioning & deploy notifications" in the README).
 
+## [1.1.1] - 2026-11-30
+
+### Added
+
+- **Swap audit log + weekly digest line.** Automatic sensor swaps are still
+  silent when they happen, but are now recorded (`sensor_swaps` table - run
+  `npm run db:migrate:remote`) and summarized in the weekly admin digest
+  (`sensor swaps (7d): N` plus the from -> to sensor and reason for each), so a
+  location that keeps churning through sensors is visible.
+
+### Changed
+
+- **Replacement and peer searches are outdoor-only** (`location_type=0`).
+  Previously an indoor sensor could be chosen as a stand-in, or counted as a
+  "peer" in flatline/erratic checks, despite reading indoor air.
+- **Replacement sensors are cross-checked.** Instead of blindly taking the
+  closest healthy sensor, the nearest candidates' AQIs are compared and a
+  candidate that disagrees with the group's median (more than 30% / 10 AQI)
+  is skipped; if none agree, no swap happens (and the admin is alerted as
+  before). With fewer than 3 comparable sensors nearby it falls back to the
+  nearest, rather than leave a dead location stuck.
+
 ## [1.1.0] - 2026-11-30
 
 ### Added

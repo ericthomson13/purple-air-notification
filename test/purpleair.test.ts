@@ -866,3 +866,46 @@ describe("checkAndHealErratic replay: real Leadville, CO incident (2026-07-29)",
     expect(updated?.sensor_index).toBe(183825);
   });
 });
+
+describe("findNearestSensor candidate selection", () => {
+  const COLS = ["sensor_index", "name", "latitude", "longitude", "last_seen", "pm2.5_cf_1_a", "pm2.5_cf_1_b", "humidity", "temperature"];
+  const nowS = () => Math.floor(Date.now() / 1000);
+  // distance is encoded in longitude offset from the search point (40, -105).
+  const cand = (idx: number, dist: number, pm25: number, humidity: number | null = 40) => [idx, `S${idx}`, 40, -105 + dist, nowS(), pm25, pm25, humidity, 20];
+
+  function stubList(rows: Array<Array<number | string | null>>) {
+    const fn = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ fields: COLS, data: rows }), { status: 200 }));
+    vi.stubGlobal("fetch", fn);
+    return fn;
+  }
+
+  it("asks PurpleAir for outdoor sensors only", async () => {
+    const fn = stubList([cand(1, 0.01, 5)]);
+    await findNearestSensor(40, -105, "key");
+    expect(String(fn.mock.calls[0][0])).toContain("location_type=0");
+  });
+
+  it("skips a closest-but-outlier sensor when 3+ neighbors agree with each other", async () => {
+    stubList([cand(1, 0.001, 90), cand(2, 0.01, 5), cand(3, 0.02, 6), cand(4, 0.03, 5)]);
+    const best = await findNearestSensor(40, -105, "key");
+    expect(best?.sensorIndex).toBe(2);
+  });
+
+  it("returns null when no nearby sensor agrees with the group", async () => {
+    // AQIs spread far apart (~20 / ~55 / ~155 / ~300+): none is within 30% of the median.
+    stubList([cand(1, 0.001, 5), cand(2, 0.01, 15), cand(3, 0.02, 60), cand(4, 0.03, 250)]);
+    expect(await findNearestSensor(40, -105, "key")).toBeNull();
+  });
+
+  it("falls back to simply the nearest when there are too few comparable sensors", async () => {
+    stubList([cand(7, 0.005, 50), cand(8, 0.02, 5)]);
+    const best = await findNearestSensor(40, -105, "key");
+    expect(best?.sensorIndex).toBe(7);
+  });
+
+  it("skips candidates with no humidity", async () => {
+    stubList([cand(1, 0.001, 5, null), cand(2, 0.02, 5)]);
+    const best = await findNearestSensor(40, -105, "key");
+    expect(best?.sensorIndex).toBe(2);
+  });
+});

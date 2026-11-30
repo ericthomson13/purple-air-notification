@@ -1,6 +1,6 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { addLocation, addSubscription, getLocationBySlug, insertReadingHistory } from "../src/db";
+import { addLocation, addSubscription, getLocationBySlug, insertReadingHistory, updateLocationSensor } from "../src/db";
 import worker, { checkPointsBalance, pollIfDue, pollLocations, sendWeeklySubscriberDigest } from "../src/index";
 import type { Env } from "../src/types";
 
@@ -620,7 +620,22 @@ describe("pollLocations", () => {
 
 describe("sendWeeklySubscriberDigest", () => {
   beforeEach(async () => {
-    await env.DB.batch([env.DB.prepare("DELETE FROM subscriptions"), env.DB.prepare("DELETE FROM locations")]);
+    await env.DB.batch([env.DB.prepare("DELETE FROM subscriptions"), env.DB.prepare("DELETE FROM sensor_swaps"), env.DB.prepare("DELETE FROM locations")]);
+  });
+
+  it("lists the week's automatic sensor swaps so silent self-heals stay visible", async () => {
+    const a = await makeLocation("digest-swap-co", 0, 0);
+    await updateLocationSensor(env.DB, a.id, 4242, "unusable: PurpleAir sensor 1 data is stale (500 min old)");
+    await env.DB.prepare("INSERT INTO sensor_swaps (location_id, slug, from_sensor, to_sensor, reason, created_at) VALUES (?, 'old-co', 1, 2, 'flatlined', datetime('now', '-30 days'))").bind(a.id).run();
+
+    const fn = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal("fetch", fn);
+    await sendWeeklySubscriberDigest(testEnv({ ADMIN_CHAT_ID: "999" }));
+
+    const text = telegramSends(fn)[0].text;
+    expect(text).toContain("sensor swaps (7d): 1");
+    expect(text).toContain(`• digest-swap-co: ${a.sensor_index} → 4242 (unusable: PurpleAir sensor 1 data is stale`);
+    expect(text).not.toContain("old-co"); // older than 7 days
   });
 
   it("DMs ADMIN_CHAT_ID with subscription/location/user/country counts as a table", async () => {
@@ -638,7 +653,7 @@ describe("sendWeeklySubscriberDigest", () => {
     const sends = telegramSends(fn);
     expect(sends).toHaveLength(1);
     expect(sends[0].chatId).toBe(999);
-    expect(sends[0].text).toBe("📊 Weekly update\n\nusers: 2\nsubscriptions: 3\nlocations: 2\ncountries: 2");
+    expect(sends[0].text).toBe("📊 Weekly update\n\nusers: 2\nsubscriptions: 3\nlocations: 2\ncountries: 2\nsensor swaps (7d): 0");
   });
 
   it("does nothing when ADMIN_CHAT_ID isn't set", async () => {

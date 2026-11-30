@@ -79,6 +79,11 @@ Just want to subscribe rather than run this yourself? See
     if several of them stayed genuinely stable over the same window (not
     just a real, shared regional event that made everyone's reading swing).
 
+  Replacement and peer searches only consider outdoor sensors, and a
+  replacement must agree with the median of its nearest neighbors (the closest
+  sensor isn't trusted just for being closest). Every auto-swap is logged to
+  `sensor_swaps` and summarized in the weekly digest.
+
   Either check auto-swaps to a healthy nearby sensor the same way a
   diverging-channel sensor gets swapped. Subscribers can also proactively
   flag a location with `/reportissue <slug>`, which runs all of these checks

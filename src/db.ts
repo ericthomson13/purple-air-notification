@@ -42,14 +42,36 @@ export function deleteLocation(db: D1Database, locationId: number) {
     db.prepare("DELETE FROM readings_history WHERE location_id = ?").bind(locationId),
     db.prepare("DELETE FROM subscriptions WHERE location_id = ?").bind(locationId),
     db.prepare("DELETE FROM sensor_reports WHERE location_id = ?").bind(locationId),
+    db.prepare("DELETE FROM sensor_swaps WHERE location_id = ?").bind(locationId),
     db.prepare("DELETE FROM locations WHERE id = ?").bind(locationId),
   ]);
 }
 
 // Used when a location's sensor turns out to be unreliable (e.g. diverging
 // A/B channels) and gets swapped for a healthier nearby one.
-export function updateLocationSensor(db: D1Database, locationId: number, sensorIndex: number) {
-  return db.prepare("UPDATE locations SET sensor_index = ? WHERE id = ?").bind(sensorIndex, locationId).run();
+// Also records the swap in sensor_swaps (old sensor read in the same batch,
+// before the update) so automatic swaps stay auditable - see the weekly digest.
+export function updateLocationSensor(db: D1Database, locationId: number, sensorIndex: number, reason = "unspecified") {
+  return db.batch([
+    db
+      .prepare(
+        `INSERT INTO sensor_swaps (location_id, slug, from_sensor, to_sensor, reason)
+         SELECT id, slug, sensor_index, ?, ? FROM locations WHERE id = ? AND sensor_index != ?`,
+      )
+      .bind(sensorIndex, reason, locationId, sensorIndex),
+    db.prepare("UPDATE locations SET sensor_index = ? WHERE id = ?").bind(sensorIndex, locationId),
+  ]);
+}
+
+export async function getRecentSensorSwaps(db: D1Database, days: number) {
+  const { results } = await db
+    .prepare(
+      `SELECT slug, from_sensor, to_sensor, reason, created_at FROM sensor_swaps
+       WHERE created_at >= datetime('now', '-' || ? || ' days') ORDER BY created_at DESC`,
+    )
+    .bind(days)
+    .all<{ slug: string; from_sensor: number; to_sensor: number; reason: string; created_at: string }>();
+  return results;
 }
 
 export function updateLocationReading(db: D1Database, locationId: number, aqi: number, level: number) {

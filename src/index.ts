@@ -5,6 +5,7 @@ import {
   countDistinctSubscribers,
   countLocations,
   getAppState,
+  getRecentSensorSwaps,
   getPollingSignals,
   listLocations,
   listLocationSlugs,
@@ -300,12 +301,19 @@ export async function sendWeeklySubscriberDigest(env: Env): Promise<void> {
     ]);
     const countries = new Set(slugRows.results.map((row) => countryForSlug(row.slug))).size;
 
+    // Auto-swaps are silent when they happen; this is where they surface.
+    const swaps = await getRecentSensorSwaps(env.DB, 7);
+    const swapLines = swaps.slice(0, 10).map((w) => `• ${w.slug}: ${w.from_sensor} → ${w.to_sensor} (${w.reason.split(" (")[0]})`);
+    if (swaps.length > swapLines.length) swapLines.push(`• …and ${swaps.length - swapLines.length} more`);
+
     const text =
       "📊 Weekly update\n\n" +
       `users: ${distinctUsers}\n` +
       `subscriptions: ${subscriptions}\n` +
       `locations: ${locations}\n` +
-      `countries: ${countries}`;
+      `countries: ${countries}\n` +
+      `sensor swaps (7d): ${swaps.length}` +
+      (swapLines.length ? `\n${swapLines.join("\n")}` : "");
     await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, Number(env.ADMIN_CHAT_ID), text);
   } catch (err) {
     console.error("Failed to send weekly subscriber digest:", err);

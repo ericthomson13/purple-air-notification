@@ -62,3 +62,19 @@ CREATE TABLE IF NOT EXISTS app_state (
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- Audit trail of automatic sensor swaps (divergence/offline/flatline/erratic
+-- self-heals). Swaps are deliberately silent to subscribers and the admin, so
+-- this is what the weekly digest summarizes - and what shows if a location
+-- keeps churning through sensors.
+CREATE TABLE IF NOT EXISTS sensor_swaps (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  location_id INTEGER NOT NULL REFERENCES locations(id) ON DELETE CASCADE,
+  slug TEXT NOT NULL,
+  from_sensor INTEGER NOT NULL,
+  to_sensor INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_sensor_swaps_created ON sensor_swaps(created_at);
