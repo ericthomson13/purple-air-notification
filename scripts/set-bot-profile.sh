@@ -29,7 +29,7 @@ curl -s "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setMyCommands" \
       {"command": "settings", "description": "Show your subscriptions and alert settings"},
       {"command": "threshold", "description": "Only get alerts for bigger changes, e.g. /threshold 100"},
       {"command": "updates", "description": "Turn bot news and announcements on or off"},
-      {"command": "reportissue", "description": "Flag a sensor that seems wrong for a location you're subscribed to"}
+      {"command": "reportissue", "description": "Flag a sensor that seems wrong for a location you follow"}
     ]
   }'
 echo ""
