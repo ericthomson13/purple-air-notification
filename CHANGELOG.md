@@ -5,6 +5,25 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions correspond to `package.json`'s version, bumped via `npm version`
 (see "Versioning & deploy notifications" in the README).
 
+## [1.1.2] - 2026-11-30
+
+### Added
+
+- **PurpleAir budget in the weekly digest.** Besides the raw balance, the
+  Wednesday DM now shows the average daily burn over the last 7 days and an
+  estimated runway ("~12 months (about Dec 2027)"). Until there's enough
+  history it says so instead of guessing.
+- `points_snapshots` table (run `npm run db:migrate:remote`): a balance
+  snapshot at most every 6 hours, kept 60 days. Burn only counts *drops*
+  between snapshots, so a top-up doesn't distort it.
+
+### Changed
+
+- The low-balance warning now uses the same 7-day average for its "runs out
+  within 7 days" projection instead of a single pair of snapshots, so one
+  busy day (or the balance's reporting lag) is less likely to cause a false
+  alarm.
+
 ## [1.1.1] - 2026-11-30
 
 ### Added

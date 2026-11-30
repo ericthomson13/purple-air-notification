@@ -78,3 +78,13 @@ CREATE TABLE IF NOT EXISTS sensor_swaps (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sensor_swaps_created ON sensor_swaps(created_at);
+
+-- Periodic PurpleAir API-points balance snapshots, used to estimate burn rate
+-- and remaining runway (see src/points.ts). Purged after 60 days.
+CREATE TABLE IF NOT EXISTS points_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  remaining INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_points_snapshots_created ON points_snapshots(created_at);

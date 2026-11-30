@@ -638,6 +638,41 @@ describe("sendWeeklySubscriberDigest", () => {
     expect(text).not.toContain("old-co"); // older than 7 days
   });
 
+  function digestFetch(remaining: number | null) {
+    return vi.fn().mockImplementation(async (input: RequestInfo | URL) =>
+      urlOf(input).includes("/v1/organization") && remaining !== null
+        ? new Response(JSON.stringify({ remaining_points: remaining }), { status: 200 })
+        : new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    );
+  }
+
+  it("shows points balance, daily burn and estimated runway from a week of snapshots", async () => {
+    await env.DB.batch([env.DB.prepare("DELETE FROM points_snapshots")]);
+    await env.DB.prepare("INSERT INTO points_snapshots (remaining, created_at) VALUES (1000000, datetime('now', '-4 days'))").run();
+    await env.DB.prepare("INSERT INTO points_snapshots (remaining, created_at) VALUES (995000, datetime('now', '-2 days'))").run();
+    const fn = digestFetch(990000); // 10k used over 4 days -> 2.5k/day -> ~396 days
+    vi.stubGlobal("fetch", fn);
+
+    await sendWeeklySubscriberDigest(testEnv({ ADMIN_CHAT_ID: "999" }));
+
+    const text = telegramSends(fn)[0].text;
+    expect(text).toContain("purpleair points: 990,000");
+    expect(text).toContain("burn: ~2,500/day (7d avg)");
+    expect(text).toMatch(/estimated runway: ~1[23] months \(about \w{3} \d{4}\)/);
+  });
+
+  it("says there isn't enough history yet when there is only one snapshot", async () => {
+    await env.DB.batch([env.DB.prepare("DELETE FROM points_snapshots")]);
+    const fn = digestFetch(990000);
+    vi.stubGlobal("fetch", fn);
+
+    await sendWeeklySubscriberDigest(testEnv({ ADMIN_CHAT_ID: "999" }));
+
+    const text = telegramSends(fn)[0].text;
+    expect(text).toContain("purpleair points: 990,000");
+    expect(text).toContain("burn: not enough history yet");
+  });
+
   it("DMs ADMIN_CHAT_ID with subscription/location/user/country counts as a table", async () => {
     const a = await makeLocation("digest-a-co", 0, 0); // US
     const b = await makeLocation("digest-b-on", 0, 0); // Canada
@@ -653,7 +688,7 @@ describe("sendWeeklySubscriberDigest", () => {
     const sends = telegramSends(fn);
     expect(sends).toHaveLength(1);
     expect(sends[0].chatId).toBe(999);
-    expect(sends[0].text).toBe("📊 Weekly update\n\nusers: 2\nsubscriptions: 3\nlocations: 2\ncountries: 2\nsensor swaps (7d): 0");
+    expect(sends[0].text).toBe("📊 Weekly update\n\nusers: 2\nsubscriptions: 3\nlocations: 2\ncountries: 2\nsensor swaps (7d): 0\n\npurpleair points: unavailable");
   });
 
   it("does nothing when ADMIN_CHAT_ID isn't set", async () => {
@@ -681,7 +716,9 @@ describe("scheduled() cron branching", () => {
     await waitOnExecutionContext(ctx);
 
     // Only the digest DM should have gone out - no PurpleAir fetch for the poll.
-    expect(fn.mock.calls.every(([input]: any[]) => String(typeof input === "string" ? input : input.url ?? input).includes("api.telegram.org"))).toBe(true);
+    // No *poll* fetch (the digest only reads the free balance endpoint).
+    expect(fn.mock.calls.every(([input]: any[]) => /api\.telegram\.org|\/v1\/organization/.test(String(typeof input === "string" ? input : input.url ?? input)))).toBe(true);
+    expect(fn.mock.calls.some(([input]: any[]) => urlOf(input).includes("show_only"))).toBe(false);
     expect(telegramSends(fn).some((s) => s.text.includes("subscriptions:"))).toBe(true);
   });
 
@@ -854,7 +891,7 @@ describe("pollIfDue (adaptive polling)", () => {
 
 describe("checkPointsBalance", () => {
   beforeEach(async () => {
-    await env.DB.prepare("DELETE FROM app_state").run();
+    await env.DB.batch([env.DB.prepare("DELETE FROM app_state"), env.DB.prepare("DELETE FROM points_snapshots")]);
   });
 
   function stubBalance(points: number | null) {
@@ -889,7 +926,7 @@ describe("checkPointsBalance", () => {
 
   it("warns when the projected runway is short even if the balance looks large", async () => {
     // Snapshot 1 day ago at 600k; now 500k -> burning 100k/day -> 5 days left.
-    await env.DB.prepare("INSERT INTO app_state (key, value, updated_at) VALUES ('purpleair_points_snapshot', '600000', datetime('now', '-1 day'))").run();
+    await env.DB.prepare("INSERT INTO points_snapshots (remaining, created_at) VALUES (600000, datetime('now', '-1 day'))").run();
     const fn = stubBalance(500_000);
     await checkPointsBalance(testEnv({ ADMIN_CHAT_ID: "999" }));
     const sends = telegramSends(fn);

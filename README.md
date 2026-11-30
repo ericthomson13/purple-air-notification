@@ -157,7 +157,8 @@ https://community.purpleair.com/t/about-the-purpleair-api/7145
 You'll get back a key that looks like a UUID. That's `PURPLEAIR_API_KEY` below.
 
 **Points & rotating the key.** PurpleAir API usage is prepaid in points. The
-Worker DMs `ADMIN_CHAT_ID` when the balance drops under 100k points (or is
+weekly digest reports your balance, average daily burn and estimated runway
+("~12 months"), and the Worker DMs `ADMIN_CHAT_ID` when the balance drops under 100k points (or is
 projected to run out within 7 days), and again if calls start failing with HTTP
 402. To switch to a new key (or after topping up a new one), put it in `.env`
 as `PURPLEAIR_API_KEY` and run `npm run key:rotate` - it checks the key is valid

@@ -240,3 +240,28 @@ export async function getPollingSignals(db: D1Database, windowMinutes: number) {
     anyLevelChange: (recent?.any_level_change ?? 0) === 1,
   };
 }
+
+// Records a PurpleAir points-balance snapshot unless one was already taken
+// within minAgeMinutes (so per-poll callers don't write a row every run).
+export async function recordPointsSnapshot(db: D1Database, remaining: number, minAgeMinutes: number): Promise<void> {
+  const last = await db
+    .prepare("SELECT (julianday('now') - julianday(MAX(created_at))) * 1440 AS age FROM points_snapshots")
+    .first<{ age: number | null }>();
+  if (last?.age != null && last.age < minAgeMinutes) return;
+  await db.prepare("INSERT INTO points_snapshots (remaining) VALUES (?)").bind(remaining).run();
+}
+
+export async function getPointsSnapshots(db: D1Database, days: number) {
+  const { results } = await db
+    .prepare(
+      `SELECT remaining, julianday(created_at) AS day FROM points_snapshots
+       WHERE created_at >= datetime('now', '-' || ? || ' days') ORDER BY created_at ASC, id ASC`,
+    )
+    .bind(days)
+    .all<{ remaining: number; day: number }>();
+  return results;
+}
+
+export function purgeOldPointsSnapshots(db: D1Database) {
+  return db.prepare("DELETE FROM points_snapshots WHERE created_at < datetime('now', '-60 days')").run();
+}

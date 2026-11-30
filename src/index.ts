@@ -5,14 +5,18 @@ import {
   countDistinctSubscribers,
   countLocations,
   getAppState,
+  getPointsSnapshots,
   getRecentSensorSwaps,
   getPollingSignals,
   listLocations,
   listLocationSlugs,
   listSubscriptionsForLocation,
+  purgeOldPointsSnapshots,
   purgeOldReadings,
+  recordPointsSnapshot,
   setAppState,
 } from "./db";
+import { burnPerDay, formatRunway, runwayDays } from "./points";
 import { shouldPollNow, VOLATILITY_WINDOW_MIN } from "./polling";
 import {
   checkAndHealErratic,
@@ -92,24 +96,23 @@ const OUT_OF_POINTS_ALERT_COOLDOWN_MIN = 24 * 60;
 export const LOW_POINTS_THRESHOLD = 100_000;
 export const LOW_POINTS_RUNWAY_DAYS = 7;
 const LOW_POINTS_ALERT_KEY = "purpleair_low_points_alert";
-const POINTS_SNAPSHOT_KEY = "purpleair_points_snapshot";
-const POINTS_SNAPSHOT_MIN_AGE_MIN = 6 * 60; // burn estimates need a real time gap
+const POINTS_SNAPSHOT_MIN_AGE_MIN = 6 * 60; // don't write a snapshot row every poll
+const BURN_WINDOW_DAYS = 7;
+
+// Current balance, plus burn rate and runway averaged over the last week of
+// snapshots (null until there's enough history). Records a snapshot.
+async function pointsStatus(env: Env, minSnapshotAgeMin: number) {
+  const remaining = await fetchRemainingPoints(env.PURPLEAIR_API_KEY);
+  await recordPointsSnapshot(env.DB, remaining, minSnapshotAgeMin);
+  const burn = burnPerDay(await getPointsSnapshots(env.DB, BURN_WINDOW_DAYS));
+  return { remaining, burn, runway: runwayDays(remaining, burn) };
+}
 
 export async function checkPointsBalance(env: Env): Promise<void> {
   try {
-    const remaining = await fetchRemainingPoints(env.PURPLEAIR_API_KEY);
+    const { remaining, runway: runwayLeft } = await pointsStatus(env, POINTS_SNAPSHOT_MIN_AGE_MIN);
 
-    let runwayDays: number | null = null;
-    const snapshot = await getAppState(env.DB, POINTS_SNAPSHOT_KEY);
-    if (snapshot && snapshot.ageMinutes >= POINTS_SNAPSHOT_MIN_AGE_MIN) {
-      const burnPerDay = ((Number(snapshot.value) - remaining) / snapshot.ageMinutes) * 1440;
-      if (burnPerDay > 0) runwayDays = remaining / burnPerDay;
-    }
-    if (!snapshot || snapshot.ageMinutes >= POINTS_SNAPSHOT_MIN_AGE_MIN) {
-      await setAppState(env.DB, POINTS_SNAPSHOT_KEY, String(remaining));
-    }
-
-    const low = remaining < LOW_POINTS_THRESHOLD || (runwayDays !== null && runwayDays < LOW_POINTS_RUNWAY_DAYS);
+    const low = remaining < LOW_POINTS_THRESHOLD || (runwayLeft !== null && runwayLeft < LOW_POINTS_RUNWAY_DAYS);
     if (!low) return;
 
     const last = await getAppState(env.DB, LOW_POINTS_ALERT_KEY);
@@ -119,7 +122,7 @@ export async function checkPointsBalance(env: Env): Promise<void> {
       env,
       null,
       `⚠️ PurpleAir API points are running low: ${remaining.toLocaleString("en-US")} left` +
-        (runwayDays !== null ? ` (~${Math.max(0, runwayDays).toFixed(1)} days at the current rate)` : "") +
+        (runwayLeft !== null ? ` (~${runwayLeft.toFixed(1)} days at the current rate)` : "") +
         `. Add points at develop.purpleair.com before polling stops. (This alert repeats at most once a day.)`,
     );
   } catch (err) {
@@ -280,6 +283,7 @@ export async function pollLocations(env: Env): Promise<void> {
 
   try {
     await purgeOldReadings(env.DB);
+    await purgeOldPointsSnapshots(env.DB);
   } catch (err) {
     console.error("Failed to purge old readings:", err);
   }
@@ -306,6 +310,21 @@ export async function sendWeeklySubscriberDigest(env: Env): Promise<void> {
     const swapLines = swaps.slice(0, 10).map((w) => `• ${w.slug}: ${w.from_sensor} → ${w.to_sensor} (${w.reason.split(" (")[0]})`);
     if (swaps.length > swapLines.length) swapLines.push(`• …and ${swaps.length - swapLines.length} more`);
 
+    // PurpleAir API budget: balance, weekly-average burn, and what that
+    // means in time rather than a raw number. Never blocks the digest.
+    let pointsLines = "";
+    try {
+      const { remaining, burn, runway } = await pointsStatus(env, 0);
+      pointsLines =
+        `\n\npurpleair points: ${remaining.toLocaleString("en-US")}\n` +
+        (burn !== null && runway !== null
+          ? `burn: ~${Math.round(burn).toLocaleString("en-US")}/day (${BURN_WINDOW_DAYS}d avg)\nestimated runway: ${formatRunway(runway)}`
+          : "burn: not enough history yet");
+    } catch (err) {
+      console.error("Failed to read PurpleAir points for digest:", err);
+      pointsLines = "\n\npurpleair points: unavailable";
+    }
+
     const text =
       "📊 Weekly update\n\n" +
       `users: ${distinctUsers}\n` +
@@ -313,7 +332,8 @@ export async function sendWeeklySubscriberDigest(env: Env): Promise<void> {
       `locations: ${locations}\n` +
       `countries: ${countries}\n` +
       `sensor swaps (7d): ${swaps.length}` +
-      (swapLines.length ? `\n${swapLines.join("\n")}` : "");
+      (swapLines.length ? `\n${swapLines.join("\n")}` : "") +
+      pointsLines;
     await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, Number(env.ADMIN_CHAT_ID), text);
   } catch (err) {
     console.error("Failed to send weekly subscriber digest:", err);
