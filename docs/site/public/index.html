@@ -341,12 +341,16 @@ if (pm25 &lt; 343) {
 
 <h2 id="sensor-health">Sensor health checks</h2>
 <p>
-  Individual PurpleAir sensors can go wrong in more than one way, and this bot checks for three of them
-  on every scheduled poll, automatically switching a location to a nearby healthy sensor whenever it
+  Individual PurpleAir sensors can go wrong in more than one way, and this bot checks for four of them
+  on the scheduled polls, automatically switching a location to a nearby healthy sensor whenever it
   confirms one:
 </p>
 <div class="card">
-  <p style="margin-top:0"><strong>Diverging channels.</strong> Each sensor has two independent PM2.5
+  <p style="margin-top:0"><strong>Offline sensors.</strong> A sensor that has stopped reporting for a few
+  hours, or that doesn't measure something the AQI calculation needs (like humidity), can't produce a
+  trustworthy reading at all, so the bot switches to the nearest healthy sensor. Short gaps are
+  ignored, since sensors drop out briefly all the time.</p>
+  <p><strong>Diverging channels.</strong> Each sensor has two independent PM2.5
   sensors that normally agree closely. Occasionally one fails (dust, insects, moisture) and reports
   wildly different numbers from the other — this bot checks for that disagreement before trusting a
   reading.</p>
@@ -426,7 +430,7 @@ if (pm25 &lt; 343) {
   </li>
   <li>
     <span class="src-title"><a href="https://api.purpleair.com/" target="_blank" rel="noopener">PurpleAir API documentation</a></span>
-    <span class="src-desc">The sensor data source this bot polls every 10 minutes.</span>
+    <span class="src-desc">The sensor data source this bot polls — every 10 to 30 minutes, depending on how quickly air quality is changing.</span>
   </li>
   <li>
     <span class="src-title"><a href="https://map.purpleair.com/" target="_blank" rel="noopener">PurpleAir Map</a></span>

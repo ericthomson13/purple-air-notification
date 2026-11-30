@@ -54,9 +54,15 @@ Just want to subscribe rather than run this yourself? See
   locations, unique users) so you can track growth week to week. No-ops if
   `ADMIN_CHAT_ID` isn't set. The `scheduled()` handler tells the two
   triggers apart via `controller.cron` (see `src/index.ts`).
-- Sensor self-healing goes beyond just disagreeing A/B channels — two more
-  failure modes are checked on every scheduled poll, both real incidents we
-  hit with the same Leadville, CO sensor:
+- Sensor self-healing goes beyond just disagreeing A/B channels — three more
+  failure modes are handled on the scheduled poll (the first two were real
+  incidents we hit with the same Leadville, CO sensor):
+  - **Offline or unsupported**: a sensor that hasn't reported for 3+ hours,
+    or that doesn't report a field an AQI needs (e.g. no humidity probe), is
+    swapped for the nearest healthy sensor straight away — no peer
+    confirmation needed, since there's no reading to second-guess. Shorter
+    gaps (1–3h) are treated as a blip and left alone. Coordinates for the
+    nearby search are fetched on demand, since polling doesn't request them.
   - **Flatlined**: the sensor's *reported* AQI stays essentially flat for
     hours while nearby sensors show normal variation (`checkAndHealFlatline`
     in `src/purpleair.ts`) — it kept updating on schedule (so it never
@@ -82,9 +88,9 @@ Just want to subscribe rather than run this yourself? See
   deliberately silent — no `ADMIN_CHAT_ID` DM — since routine self-healing,
   especially between nearby/co-located sensors, doesn't need a human's
   attention. `ADMIN_CHAT_ID` only gets DM'd for the case a human actually
-  needs to act on: a confirmed-bad sensor (diverging channels, or a
+  needs to act on: a confirmed-bad sensor (diverging channels, offline, or a
   `/reportissue` that couldn't be auto-resolved) with no healthy replacement
-  found nearby.
+  found nearby — at most one DM per location per day.
 
 ### Why this stack
 
