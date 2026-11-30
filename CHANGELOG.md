@@ -5,6 +5,40 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions correspond to `package.json`'s version, bumped via `npm version`
 (see "Versioning & deploy notifications" in the README).
 
+## [1.0.0] - 2026-11-30
+
+First stable release. Prompted by an incident where the PurpleAir API key ran
+out of prepaid points (balance hit -152) and every poll silently failed for
+hours with only truncated errors in the Cloudflare logs.
+
+### Added
+
+- **Out-of-points alert.** A 402 from PurpleAir now stops the poll and DMs
+  `ADMIN_CHAT_ID` (at most once per 24h) instead of logging one failure per
+  location every cycle.
+- **Low-balance warning.** Each poll checks PurpleAir's free
+  `/v1/organization` endpoint and DMs the admin (at most daily) when the
+  balance is under 100k points or projected, from observed burn, to run out
+  within 7 days.
+- **Adaptive polling.** The 10-minute cron now only polls when due: every 30
+  min when everything is calm and Good, 20 min if any location is above Good
+  or moving, 10 min on a large AQI swing or recent level change.
+- `npm run key:rotate` to validate and swap in a new `PURPLEAIR_API_KEY`
+  (`secrets:sync` only fills in missing secrets).
+- `app_state` table (run `npm run db:migrate:remote`).
+
+### Changed
+
+- **Batched polling.** All locations' sensors are fetched in one PurpleAir
+  call (`show_only=`) instead of one call each; sensors missing from the
+  batch fall back to an individual fetch.
+- PurpleAir API errors are now one readable line (`PurpleAir API error 402:
+  PaymentRequiredError - ...`) instead of a multi-line JSON body that the
+  logs dashboard truncated.
+- Poll cadence is no longer a fixed 10 minutes, so the flatline/erratic
+  checks' history windows (last 12-18 readings) now span longer wall-clock
+  time on calm days.
+
 ## [0.2.1] - 2026-07-29
 
 ### Changed
