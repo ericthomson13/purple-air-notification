@@ -398,6 +398,9 @@ if (pm25 &lt; 343) {
     <tr><td><code>/removelocation &lt;slug&gt;</code></td><td>Remove a location — only the chat that added it can.</td></tr>
     <tr><td><code>/unsubscribe &lt;slug&gt;</code></td><td>Stop alerts for a location (the location itself stays available for others).</td></tr>
     <tr><td><code>/status</code></td><td>Show every location you're subscribed to and its current AQI.</td></tr>
+    <tr><td><code>/settings</code></td><td>Instant readout of your subscriptions (with their last-checked AQI), your alert threshold and your update preference — no live lookup, so it's immediate.</td></tr>
+    <tr><td><code>/threshold &lt;all|100|150|200|300&gt;</code></td><td>Only get alerts for bigger changes. <code>/threshold 150</code> means you're told when air quality crosses 150, 200 or 300 (in either direction) and skip the smaller 50/100 changes. <code>/threshold all</code> goes back to every boundary.</td></tr>
+    <tr><td><code>/updates &lt;on|off&gt;</code></td><td>Opt in or out of occasional announcements about new features. Your AQI alerts are never affected.</td></tr>
     <tr><td><code>/reportissue &lt;slug&gt;</code></td><td>Think a location's sensor looks wrong? Flag it — see <a href="#sensor-health">Sensor health checks</a> above.</td></tr>
     <tr><td><code>/documentation</code></td><td>Links back to this page.</td></tr>
   </tbody>

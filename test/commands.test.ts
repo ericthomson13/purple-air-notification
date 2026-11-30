@@ -1,7 +1,17 @@
 import { env } from "cloudflare:test";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleTelegramUpdate } from "../src/commands";
-import { addLocation, addSubscription, countSubscriptionsForLocation, getLocationBySlug } from "../src/db";
+import {
+  addLocation,
+  addSubscription,
+  countSubscriptionsForLocation,
+  getAppState,
+  getChatSettings,
+  getLocationBySlug,
+  setChatAnnouncements,
+  setChatMinAqi,
+  updateLocationReading,
+} from "../src/db";
 import type { Env } from "../src/types";
 
 function sensorResponse(overrides: Partial<{ pm25: number; lastSeenSecondsAgo: number }> = {}) {
@@ -903,5 +913,165 @@ describe("subscriber safety net", () => {
     const adminMessages = telegramMessagesTo(fn, 777);
     expect(adminMessages.some((t) => t.includes("has reached 50 subscribers"))).toBe(true);
     expect(adminMessages.some((t) => t.includes("Workers Paid"))).toBe(true);
+  });
+});
+
+describe("per-user alert settings commands", () => {
+  beforeEach(async () => {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM subscriptions"),
+      env.DB.prepare("DELETE FROM chat_settings"),
+      env.DB.prepare("DELETE FROM app_state"),
+      env.DB.prepare("DELETE FROM locations"),
+    ]);
+  });
+
+  it("/threshold with no argument shows the current setting and the options", async () => {
+    const { fn } = installMockFetch();
+    await handleTelegramUpdate(updateFor(901, "/threshold"), testEnv());
+    const [reply] = telegramMessagesTo(fn, 901);
+    expect(reply).toContain("every boundary (50/100/150/200/300)");
+    expect(reply).toContain("/threshold 150");
+  });
+
+  it("/threshold <n> saves it for the chat and confirms", async () => {
+    const { fn } = installMockFetch();
+    await handleTelegramUpdate(updateFor(902, "/threshold 150"), testEnv());
+    expect(telegramMessagesTo(fn, 902)[0]).toContain("150/200/300");
+    expect((await getChatSettings(env.DB, 902)).min_aqi).toBe(150);
+
+    await handleTelegramUpdate(updateFor(902, "/threshold all"), testEnv());
+    expect((await getChatSettings(env.DB, 902)).min_aqi).toBe(50);
+  });
+
+  it("/threshold rejects values that aren't a boundary and leaves the setting alone", async () => {
+    const { fn } = installMockFetch();
+    await handleTelegramUpdate(updateFor(903, "/threshold 75"), testEnv());
+    expect(telegramMessagesTo(fn, 903)[0]).toContain("isn't one of the options");
+    expect((await getChatSettings(env.DB, 903)).min_aqi).toBe(50);
+  });
+
+  it("/subscribe reflects the user's own threshold", async () => {
+    await makeLocation("cmd-thresh-co");
+    await setChatMinAqi(env.DB, 904, 150);
+    const { fn } = installMockFetch();
+    await handleTelegramUpdate(updateFor(904, "/subscribe cmd-thresh-co"), testEnv());
+    const reply = telegramMessagesTo(fn, 904)[0];
+    expect(reply).toContain("crosses 150/200/300");
+    expect(reply).toContain("/threshold");
+    expect(reply).not.toContain("50/100/150/200/300");
+  });
+
+  it("/settings lists subscriptions with cached AQI and settings, without calling PurpleAir", async () => {
+    const a = await makeLocation("cmd-settings-a-co");
+    await addSubscription(env.DB, 905, a.id);
+    await updateLocationReading(env.DB, a.id, 42, 0);
+    await setChatMinAqi(env.DB, 905, 100);
+    await setChatAnnouncements(env.DB, 905, false);
+    const { fn, calls } = installMockFetch();
+
+    await handleTelegramUpdate(updateFor(905, "/settings"), testEnv());
+
+    const reply = telegramMessagesTo(fn, 905)[0];
+    expect(reply).toContain("Alert threshold: 100/150/200/300 only");
+    expect(reply).toContain("announcements: off");
+    expect(reply).toContain("Subscriptions (1)");
+    expect(reply).toContain("cmd-settings-a-co");
+    expect(reply).toContain("AQI 42");
+    expect(calls.some((u) => u.includes("purpleair.com"))).toBe(false);
+  });
+
+  it("/settings for someone with no subscriptions points them to /locations", async () => {
+    const { fn } = installMockFetch();
+    await handleTelegramUpdate(updateFor(906, "/settings"), testEnv());
+    expect(telegramMessagesTo(fn, 906)[0]).toContain("aren't subscribed");
+  });
+
+  it("/updates off and on toggle announcements", async () => {
+    const { fn } = installMockFetch();
+    await handleTelegramUpdate(updateFor(907, "/updates off"), testEnv());
+    expect((await getChatSettings(env.DB, 907)).announcements).toBe(false);
+    await handleTelegramUpdate(updateFor(907, "/updates on"), testEnv());
+    expect((await getChatSettings(env.DB, 907)).announcements).toBe(true);
+    await handleTelegramUpdate(updateFor(907, "/updates"), testEnv());
+    expect(telegramMessagesTo(fn, 907).at(-1)).toContain("<b>on</b>");
+  });
+
+  describe("/announce (admin only)", () => {
+    const adminEnv = () => testEnv({ ADMIN_CHAT_ID: "1000" });
+
+    async function subscribers(ids: number[]) {
+      const loc = await makeLocation("cmd-announce-co");
+      for (const id of ids) await addSubscription(env.DB, id, loc.id);
+    }
+
+    it("ignores non-admins (they just see the normal help)", async () => {
+      await subscribers([1, 2]);
+      const { fn } = installMockFetch();
+      await handleTelegramUpdate(updateFor(555, "/announce hello"), adminEnv());
+      expect(telegramMessagesTo(fn, 555)[0]).toContain("Welcome to the PurpleAir AQI notifier");
+      expect((await getAppState(env.DB, "announce_pending"))).toBeNull();
+    });
+
+    it("drafts with a preview and the recipient count, sending nothing yet", async () => {
+      await subscribers([11, 12, 13]);
+      await setChatAnnouncements(env.DB, 13, false); // opted out - not counted
+      const { fn } = installMockFetch();
+
+      await handleTelegramUpdate(updateFor(1000, "/announce New: per-user thresholds!\nTry /threshold"), adminEnv());
+
+      const msgs = telegramMessagesTo(fn, 1000);
+      expect(msgs).toHaveLength(1);
+      expect(msgs[0]).toContain("2 chat(s) will receive this");
+      expect(msgs[0]).toContain("New: per-user thresholds!\nTry /threshold");
+      for (const id of [11, 12, 13]) expect(telegramMessagesTo(fn, id)).toHaveLength(0);
+    });
+
+    it("/announce confirm sends to opted-in subscribers only, with an opt-out footer, then clears the draft", async () => {
+      await subscribers([21, 22, 23]);
+      await setChatAnnouncements(env.DB, 22, false);
+      const { fn } = installMockFetch();
+
+      await handleTelegramUpdate(updateFor(1000, "/announce Big news"), adminEnv());
+      await handleTelegramUpdate(updateFor(1000, "/announce confirm"), adminEnv());
+
+      for (const id of [21, 23]) {
+        const [m] = telegramMessagesTo(fn, id);
+        expect(m).toContain("Big news");
+        expect(m).toContain("/updates off");
+      }
+      expect(telegramMessagesTo(fn, 22)).toHaveLength(0);
+      expect(telegramMessagesTo(fn, 1000).at(-1)).toContain("all done");
+      expect(await getAppState(env.DB, "announce_pending")).toBeNull();
+
+      // Confirming again does nothing - no double-send.
+      await handleTelegramUpdate(updateFor(1000, "/announce confirm"), adminEnv());
+      expect(telegramMessagesTo(fn, 21)).toHaveLength(1);
+      expect(telegramMessagesTo(fn, 1000).at(-1)).toContain("Nothing pending");
+    });
+
+    it("/announce cancel discards the draft", async () => {
+      await subscribers([31]);
+      const { fn } = installMockFetch();
+      await handleTelegramUpdate(updateFor(1000, "/announce Oops"), adminEnv());
+      await handleTelegramUpdate(updateFor(1000, "/announce cancel"), adminEnv());
+      await handleTelegramUpdate(updateFor(1000, "/announce confirm"), adminEnv());
+      expect(telegramMessagesTo(fn, 31)).toHaveLength(0);
+    });
+
+    it("sends in batches of 40 and resumes where it left off", async () => {
+      await subscribers(Array.from({ length: 45 }, (_, i) => 2000 + i));
+      const { fn } = installMockFetch();
+
+      await handleTelegramUpdate(updateFor(1000, "/announce Batch test"), adminEnv());
+      await handleTelegramUpdate(updateFor(1000, "/announce confirm"), adminEnv());
+      expect(telegramMessagesTo(fn, 1000).at(-1)).toContain("run /announce confirm again");
+      const firstBatch = Array.from({ length: 45 }, (_, i) => 2000 + i).filter((id) => telegramMessagesTo(fn, id).length > 0);
+      expect(firstBatch).toHaveLength(40);
+
+      await handleTelegramUpdate(updateFor(1000, "/announce confirm"), adminEnv());
+      expect(telegramMessagesTo(fn, 1000).at(-1)).toContain("all done");
+      for (let i = 0; i < 45; i++) expect(telegramMessagesTo(fn, 2000 + i)).toHaveLength(1); // exactly once each
+    });
   });
 });

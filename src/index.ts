@@ -16,6 +16,7 @@ import {
   recordPointsSnapshot,
   setAppState,
 } from "./db";
+import { alertWanted } from "./settings";
 import { burnPerDay, formatRunway, runwayDays } from "./points";
 import { shouldPollNow, VOLATILITY_WINDOW_MIN } from "./polling";
 import {
@@ -201,7 +202,9 @@ export async function pollLocations(env: Env): Promise<void> {
       if (previousLevelIdx !== null && previousLevelIdx !== newLevelIdx) {
         const { results: subs } = await listSubscriptionsForLocation(env.DB, location.id);
         const text = formatAlert(location, reading.aqi, previousLevelIdx, newLevelIdx, past);
-        await Promise.all(subs.map((sub) => sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, sub.chat_id, text)));
+        // Per-subscriber threshold: skip people who only want bigger changes.
+        const wanted = subs.filter((sub) => alertWanted(sub.min_aqi, previousLevelIdx, newLevelIdx));
+        await Promise.all(wanted.map((sub) => sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, sub.chat_id, text)));
       }
 
       // Skip in any cycle where divergence self-heal already swapped this

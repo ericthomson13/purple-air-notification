@@ -347,6 +347,26 @@ subscribed to more than one at once:
 `/status` should now show both Leadville and Boulder (or whichever
 locations you've subscribed to) in one reply.
 
+### Per-user settings and announcements
+
+- `/settings` - instant readout of your subscriptions (cached AQI, no live
+  PurpleAir lookup, so it costs no API points), alert threshold and
+  announcement preference. `/status` is the live-refresh version.
+- `/threshold <all|100|150|200|300>` - the smallest AQI boundary you want
+  alerts for. You're told when air quality crosses that boundary *or any
+  higher one*, in either direction (so "150" also tells you when it drops back
+  below 150). Applies to all your subscriptions; default is every boundary.
+- `/updates <on|off>` - opt in/out of operator announcements (below). AQI
+  alerts are unaffected.
+- `/announce <message>` - **admin only** (the chat in `ADMIN_CHAT_ID`; anyone
+  else just sees the help text). Drafts an announcement and replies with a
+  preview and recipient count. `/announce confirm` sends it to every chat with
+  at least one subscription that hasn't opted out (with an opt-out footer),
+  `/announce cancel` discards it. Sends go out in batches of 40 to stay inside
+  Cloudflare's per-invocation subrequest limit - if it says to, run
+  `/announce confirm` again to continue. Nothing is ever announced
+  automatically (e.g. on deploy).
+
 ## Local development
 
 ```bash
@@ -472,7 +492,8 @@ wrangler.jsonc  Worker + cron trigger + D1 binding config
       inconsistent, and self-heals the same way it already does for
       diverging A/B channels. `/reportissue <slug>` lets a subscriber
       trigger the same checks on demand, no code changes needed per report.
-- [ ] Per-user configurable thresholds (not everyone wants alerts at all five levels)
+- [x] Per-user configurable alert thresholds (`/threshold`), a `/settings`
+      readout, and opt-out operator announcements (`/updates`, `/announce`)
 - [ ] Multi-sensor averaging per location (reduce reliance on a single sensor going offline/miscalibrated)
 - [ ] Web dashboard for browsing historical AQI per location
 - [ ] Broadcast a release's [CHANGELOG.md](./CHANGELOG.md) entry to every

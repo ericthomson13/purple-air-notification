@@ -1,6 +1,6 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { addLocation, addSubscription, getLocationBySlug, insertReadingHistory, updateLocationSensor } from "../src/db";
+import { addLocation, addSubscription, getLocationBySlug, insertReadingHistory, setChatMinAqi, updateLocationSensor } from "../src/db";
 import worker, { checkPointsBalance, pollIfDue, pollLocations, sendWeeklySubscriberDigest } from "../src/index";
 import type { Env } from "../src/types";
 
@@ -1029,5 +1029,42 @@ describe("dead-sensor self-heal", () => {
     expect(sends[0].text).toContain("dead-noreplacement-co");
     expect(sends[0].text).toContain("stale");
     expect((await getLocationBySlug(env.DB, "dead-noreplacement-co"))?.sensor_index).toBe(loc.sensor_index);
+  });
+});
+
+describe("pollLocations respects per-user alert thresholds", () => {
+  beforeEach(async () => {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM readings_history"),
+      env.DB.prepare("DELETE FROM subscriptions"),
+      env.DB.prepare("DELETE FROM chat_settings"),
+      env.DB.prepare("DELETE FROM locations"),
+    ]);
+  });
+
+  async function pollWithReading(slug: string, previousLevel: number, pm25: number, subs: Array<[number, number | null]>) {
+    const loc = await makeLocation(slug, 0, previousLevel);
+    for (const [chatId, minAqi] of subs) {
+      await addSubscription(env.DB, chatId, loc.id);
+      if (minAqi !== null) await setChatMinAqi(env.DB, chatId, minAqi);
+    }
+    const fn = vi.fn().mockImplementation(async (input: RequestInfo | URL) =>
+      urlOf(input).includes("show_only") ? batchResponse([{ sensorIndex: loc.sensor_index, pm25A: pm25 }]) : new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fn);
+    await pollLocations(testEnv());
+    return telegramSends(fn).map((s) => s.chatId).sort();
+  }
+
+  it("a small move (Good -> Moderate) only reaches subscribers who want every boundary", async () => {
+    // pm25 ~ 20 -> AQI in the Moderate range (51-100) from last_level 0 (Good)
+    const recipients = await pollWithReading("thr-small-co", 0, 20, [[1, null], [2, 100], [3, 150]]);
+    expect(recipients).toEqual([1]);
+  });
+
+  it("a big move reaches everyone whose threshold it crosses", async () => {
+    // from Good straight to a high level: crosses 50..150 at least
+    const recipients = await pollWithReading("thr-big-co", 0, 120, [[1, null], [2, 100], [3, 150], [4, 300]]);
+    expect(recipients).toEqual([1, 2, 3]); // 300 not crossed
   });
 });

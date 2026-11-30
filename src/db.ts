@@ -113,8 +113,17 @@ export function purgeOldReadings(db: D1Database) {
   return db.prepare("DELETE FROM readings_history WHERE checked_at < datetime('now', '-1 day')").run();
 }
 
+// Subscribers for a location, with each one's alert threshold (defaults to 50,
+// i.e. every boundary, for chats that never changed it).
 export function listSubscriptionsForLocation(db: D1Database, locationId: number) {
-  return db.prepare("SELECT chat_id FROM subscriptions WHERE location_id = ?").bind(locationId).all<{ chat_id: number }>();
+  return db
+    .prepare(
+      `SELECT s.chat_id, COALESCE(c.min_aqi, 50) AS min_aqi FROM subscriptions s
+       LEFT JOIN chat_settings c ON c.chat_id = s.chat_id
+       WHERE s.location_id = ?`,
+    )
+    .bind(locationId)
+    .all<{ chat_id: number; min_aqi: number }>();
 }
 
 export async function countSubscriptionsForLocation(db: D1Database, locationId: number): Promise<number> {
@@ -264,4 +273,76 @@ export async function getPointsSnapshots(db: D1Database, days: number) {
 
 export function purgeOldPointsSnapshots(db: D1Database) {
   return db.prepare("DELETE FROM points_snapshots WHERE created_at < datetime('now', '-60 days')").run();
+}
+
+export interface ChatSettings {
+  min_aqi: number;
+  announcements: boolean;
+}
+
+export const DEFAULT_MIN_AQI = 50;
+
+export async function getChatSettings(db: D1Database, chatId: number): Promise<ChatSettings> {
+  const row = await db
+    .prepare("SELECT min_aqi, announcements FROM chat_settings WHERE chat_id = ?")
+    .bind(chatId)
+    .first<{ min_aqi: number; announcements: number }>();
+  return { min_aqi: row?.min_aqi ?? DEFAULT_MIN_AQI, announcements: (row?.announcements ?? 1) === 1 };
+}
+
+export function setChatMinAqi(db: D1Database, chatId: number, minAqi: number) {
+  return db
+    .prepare(
+      `INSERT INTO chat_settings (chat_id, min_aqi) VALUES (?, ?)
+       ON CONFLICT(chat_id) DO UPDATE SET min_aqi = excluded.min_aqi, updated_at = datetime('now')`,
+    )
+    .bind(chatId, minAqi)
+    .run();
+}
+
+export function setChatAnnouncements(db: D1Database, chatId: number, on: boolean) {
+  return db
+    .prepare(
+      `INSERT INTO chat_settings (chat_id, announcements) VALUES (?, ?)
+       ON CONFLICT(chat_id) DO UPDATE SET announcements = excluded.announcements, updated_at = datetime('now')`,
+    )
+    .bind(chatId, on ? 1 : 0)
+    .run();
+}
+
+// A subscriber's locations with their cached last reading - no PurpleAir call.
+export function listSubscriptionDetailsForChat(db: D1Database, chatId: number) {
+  return db
+    .prepare(
+      `SELECT l.slug, l.name, l.last_aqi, l.last_level FROM subscriptions s
+       JOIN locations l ON l.id = s.location_id
+       WHERE s.chat_id = ? ORDER BY l.name`,
+    )
+    .bind(chatId)
+    .all<{ slug: string; name: string; last_aqi: number | null; last_level: number | null }>();
+}
+
+// Chats that should receive announcements: anyone subscribed to at least one
+// location who hasn't opted out. Ordered by chat_id so a send can resume from
+// a cursor (Workers cap subrequests per invocation, so big sends are batched).
+const ANNOUNCE_RECIPIENTS = `
+  FROM (SELECT DISTINCT chat_id FROM subscriptions) s
+  LEFT JOIN chat_settings c ON c.chat_id = s.chat_id
+  WHERE COALESCE(c.announcements, 1) = 1`;
+
+export async function countAnnouncementChats(db: D1Database): Promise<number> {
+  const row = await db.prepare(`SELECT COUNT(*) AS n ${ANNOUNCE_RECIPIENTS}`).first<{ n: number }>();
+  return row?.n ?? 0;
+}
+
+export async function listAnnouncementChats(db: D1Database, afterChatId: number, limit: number): Promise<number[]> {
+  const { results } = await db
+    .prepare(`SELECT s.chat_id ${ANNOUNCE_RECIPIENTS} AND s.chat_id > ? ORDER BY s.chat_id LIMIT ?`)
+    .bind(afterChatId, limit)
+    .all<{ chat_id: number }>();
+  return results.map((r) => r.chat_id);
+}
+
+export function deleteAppState(db: D1Database, key: string) {
+  return db.prepare("DELETE FROM app_state WHERE key = ?").bind(key).run();
 }

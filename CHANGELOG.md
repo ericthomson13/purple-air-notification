@@ -5,6 +5,26 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions correspond to `package.json`'s version, bumped via `npm version`
 (see "Versioning & deploy notifications" in the README).
 
+## [1.2.0] - 2026-11-30
+
+### Added
+
+- **Per-user alert thresholds.** `/threshold <all|100|150|200|300>` sets the
+  smallest AQI boundary a chat wants alerts for. They're told when air quality
+  crosses that boundary or any higher one, in either direction (including a
+  multi-level jump that crosses a wanted boundary). Default is every boundary,
+  so existing subscribers see no change. `/subscribe` and `/addlocation`
+  confirmations reflect each user's own setting.
+- **`/settings`**: instant readout of a chat's subscriptions (cached AQI, no
+  PurpleAir call), threshold and announcement preference.
+- **Announcements.** `/updates <on|off>` lets subscribers opt out of operator
+  announcements (default on). Admin-only `/announce <message>` drafts one with
+  a preview and recipient count, `/announce confirm` sends it (batches of 40,
+  resumable, with an opt-out footer), `/announce cancel` discards it. Never
+  fires automatically.
+- `chat_settings` table (run `npm run db:migrate:remote`); new commands added
+  to the bot's command menu (`npm run bot:profile`).
+
 ## [1.1.2] - 2026-11-30
 
 ### Added

@@ -10,7 +10,17 @@ import {
   getRecentSensorReport,
   insertReadingHistory,
   insertSensorReport,
+  countAnnouncementChats,
+  deleteAppState,
+  DEFAULT_MIN_AQI,
+  getAppState,
+  getChatSettings,
   isSubscribed,
+  listAnnouncementChats,
+  listSubscriptionDetailsForChat,
+  setAppState,
+  setChatAnnouncements,
+  setChatMinAqi,
   listLocations,
   listSubscriptionsForChat,
   listSubscriptionsForLocation,
@@ -18,6 +28,7 @@ import {
   updateLocationReading,
 } from "./db";
 import { geocodeCityState } from "./geocode";
+import { parseThreshold, thresholdSummary } from "./settings";
 import {
   checkAndHealErratic,
   checkAndHealFlatline,
@@ -77,6 +88,9 @@ function welcomeMessage(env: Env): string {
     "/removelocation &lt;slug&gt; - remove a location you added (only the adder can)\n" +
     "/unsubscribe &lt;slug&gt; - stop alerts for a location\n" +
     "/status - show your subscriptions and their current AQI\n" +
+    "/settings - show your subscriptions and alert settings (instant, no live lookup)\n" +
+    "/threshold &lt;all|100|150|200|300&gt; - only get alerts for bigger changes\n" +
+    "/updates &lt;on|off&gt; - bot news and new-feature announcements\n" +
     "/reportissue &lt;slug&gt; - flag a sensor that seems wrong for a location you're subscribed to\n" +
     docsLine +
     "\n" +
@@ -167,6 +181,105 @@ async function subscribeAndDescribeAqi(env: Env, chatId: number, location: Locat
   }
 }
 
+// "You'll be notified when it crosses ..." - reflects this chat's own
+// /threshold, with a pointer to it when they've changed it.
+async function notifyLine(env: Env, chatId: number): Promise<string> {
+  const { min_aqi } = await getChatSettings(env.DB, chatId);
+  return min_aqi === DEFAULT_MIN_AQI
+    ? "You'll be notified when it crosses 50/100/150/200/300."
+    : `You'll be notified when it crosses ${thresholdSummary(min_aqi)} (your /threshold setting).`;
+}
+
+function isAdminChat(env: Env, chatId: number): boolean {
+  return !!env.ADMIN_CHAT_ID && String(chatId) === env.ADMIN_CHAT_ID.trim();
+}
+
+const ANNOUNCE_PENDING_KEY = "announce_pending";
+const ANNOUNCE_CURSOR_KEY = "announce_cursor";
+// Workers cap subrequests per invocation (50 on the free plan), so announcements
+// go out in batches; the admin re-runs /announce confirm until it says done.
+const ANNOUNCE_BATCH = 40;
+
+const THRESHOLD_HELP =
+  "Alert threshold = the smallest AQI boundary you want to hear about. You're told when air quality crosses that boundary or any higher one, in either direction.\n\n" +
+  "/threshold all - every boundary (50/100/150/200/300), the default\n" +
+  "/threshold 100 - only 100/150/200/300\n" +
+  "/threshold 150 - only 150/200/300 (Unhealthy for Sensitive Groups and worse)\n" +
+  "/threshold 200 - only 200/300\n" +
+  "/threshold 300 - only 300 (Hazardous territory)";
+
+async function handleAnnounce(env: Env, chatId: number, args: string[], rawText: string): Promise<void> {
+  const send = (text: string) => sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, text);
+  const sub = args[0]?.toLowerCase();
+
+  if (sub === "cancel") {
+    await deleteAppState(env.DB, ANNOUNCE_PENDING_KEY);
+    await deleteAppState(env.DB, ANNOUNCE_CURSOR_KEY);
+    await send("Announcement cancelled.");
+    return;
+  }
+
+  if (sub === "confirm") {
+    const pending = await getAppState(env.DB, ANNOUNCE_PENDING_KEY);
+    if (!pending) {
+      await send("Nothing pending. Draft one with /announce &lt;message&gt;.");
+      return;
+    }
+    const cursor = Number((await getAppState(env.DB, ANNOUNCE_CURSOR_KEY))?.value ?? 0);
+    const recipients = await listAnnouncementChats(env.DB, cursor, ANNOUNCE_BATCH);
+    const body =
+      `${pending.value}\n\n<i>You're getting this because you subscribe to AQI alerts. ` +
+      `Turn off bot updates anytime with /updates off.</i>`;
+    await Promise.all(recipients.map((id) => sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, id, body)));
+
+    if (recipients.length < ANNOUNCE_BATCH) {
+      await deleteAppState(env.DB, ANNOUNCE_PENDING_KEY);
+      await deleteAppState(env.DB, ANNOUNCE_CURSOR_KEY);
+      await send(`✅ Announcement sent to the last ${recipients.length} chat(s) - all done.`);
+    } else {
+      await setAppState(env.DB, ANNOUNCE_CURSOR_KEY, String(recipients[recipients.length - 1]));
+      await send(`Sent to ${recipients.length} chats so far - run /announce confirm again to continue (Telegram/Cloudflare limits a single batch).`);
+    }
+    return;
+  }
+
+  // Draft: everything after "/announce " is the message (kept verbatim,
+  // including line breaks and HTML like <b>bold</b>).
+  const text = rawText.replace(/^\/announce(@\w+)?\s*/i, "").trim();
+  if (!text) {
+    await send("Usage: /announce &lt;message&gt; - drafts an announcement and shows a preview; then /announce confirm to send, or /announce cancel.");
+    return;
+  }
+  await setAppState(env.DB, ANNOUNCE_PENDING_KEY, text);
+  await deleteAppState(env.DB, ANNOUNCE_CURSOR_KEY);
+  const count = await countAnnouncementChats(env.DB);
+  await send(`📣 Preview (${count} chat(s) will receive this):\n\n${text}\n\n/announce confirm to send, /announce cancel to discard.`);
+}
+
+async function describeSettings(env: Env, chatId: number): Promise<string> {
+  const settings = await getChatSettings(env.DB, chatId);
+  const { results: subs } = await listSubscriptionDetailsForChat(env.DB, chatId);
+
+  const thresholdLine =
+    settings.min_aqi === DEFAULT_MIN_AQI
+      ? "Alert threshold: every boundary (50/100/150/200/300)"
+      : `Alert threshold: ${thresholdSummary(settings.min_aqi)} only`;
+  const subLines = subs.map((s) => {
+    if (s.last_aqi === null || s.last_level === null) return `- ${s.name} (<code>${s.slug}</code>): no reading yet`;
+    const level = AQI_LEVELS[s.last_level];
+    return `- ${level.emoji} ${s.name} (<code>${s.slug}</code>): AQI ${s.last_aqi}`;
+  });
+
+  return (
+    "⚙️ <b>Your settings</b>\n" +
+    `${thresholdLine} - change with /threshold\n` +
+    `Bot updates &amp; announcements: ${settings.announcements ? "on" : "off"} - change with /updates\n\n` +
+    (subs.length
+      ? `<b>Subscriptions (${subs.length})</b>\n${subLines.join("\n")}\n\nCached readings from the last check - use /status for a live refresh.`
+      : "You aren't subscribed to any locations yet. See /locations.")
+  );
+}
+
 export async function handleTelegramUpdate(update: TelegramUpdate, env: Env): Promise<void> {
   const message = update.message;
   if (!message?.text) return;
@@ -201,7 +314,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate, env: Env): Pr
       await sendTelegramMessage(
         env.TELEGRAM_BOT_TOKEN,
         chatId,
-        `Thanks for signing up to our AQI bot leveraging PurpleAir data. ${aqiLine}\n\nYou'll be notified when it crosses 50/100/150/200/300.${shareLine(env)}`,
+        `Thanks for signing up to our AQI bot leveraging PurpleAir data. ${aqiLine}\n\n${await notifyLine(env, chatId)}${shareLine(env)}`,
       );
       break;
     }
@@ -344,7 +457,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate, env: Env): Pr
       await sendTelegramMessage(
         env.TELEGRAM_BOT_TOKEN,
         chatId,
-        `Added ${newLocation.name} (${slug})${sensorNote} and subscribed you. Current AQI is ${reading.aqi} ${level.emoji} ${level.name}.${dangerZoneNote(reading.aqi)} (${AQI_CORRECTION_NOTE})\n\nYou'll be notified when it crosses 50/100/150/200/300.${shareLine(env)}`,
+        `Added ${newLocation.name} (${slug})${sensorNote} and subscribed you. Current AQI is ${reading.aqi} ${level.emoji} ${level.name}.${dangerZoneNote(reading.aqi)} (${AQI_CORRECTION_NOTE})\n\n${await notifyLine(env, chatId)}${shareLine(env)}`,
       );
       break;
     }
@@ -523,6 +636,63 @@ export async function handleTelegramUpdate(update: TelegramUpdate, env: Env): Pr
         await notifyAdmin(env, location.added_by_chat_id, `📋 /reportissue for ${location.name} (${slug}) from chat ${chatId}: ${resolution}`);
       }
       await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, reply);
+      break;
+    }
+
+    case "/settings": {
+      await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, await describeSettings(env, chatId));
+      break;
+    }
+
+    case "/threshold": {
+      if (args.length === 0) {
+        const { min_aqi } = await getChatSettings(env.DB, chatId);
+        const current = min_aqi === DEFAULT_MIN_AQI ? "every boundary (50/100/150/200/300)" : `${thresholdSummary(min_aqi)} only`;
+        await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Your alert threshold: ${current}.\n\n${THRESHOLD_HELP}`);
+        break;
+      }
+      const minAqi = parseThreshold(args[0]);
+      if (minAqi === null) {
+        await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, `"${args[0]}" isn't one of the options.\n\n${THRESHOLD_HELP}`);
+        break;
+      }
+      await setChatMinAqi(env.DB, chatId, minAqi);
+      await sendTelegramMessage(
+        env.TELEGRAM_BOT_TOKEN,
+        chatId,
+        minAqi === DEFAULT_MIN_AQI
+          ? "Got it - you'll be alerted at every boundary: 50/100/150/200/300. This applies to all your subscriptions."
+          : `Got it - you'll only be alerted when air quality crosses ${thresholdSummary(minAqi)}, in either direction. This applies to all your subscriptions.`,
+      );
+      break;
+    }
+
+    case "/updates": {
+      const choice = args[0]?.toLowerCase();
+      if (choice !== "on" && choice !== "off") {
+        const { announcements } = await getChatSettings(env.DB, chatId);
+        await sendTelegramMessage(
+          env.TELEGRAM_BOT_TOKEN,
+          chatId,
+          `Bot updates &amp; announcements (new features, important changes) are <b>${announcements ? "on" : "off"}</b> for you.\n\n/updates on - receive them\n/updates off - don't. You'll still get your AQI alerts either way.`,
+        );
+        break;
+      }
+      await setChatAnnouncements(env.DB, chatId, choice === "on");
+      await sendTelegramMessage(
+        env.TELEGRAM_BOT_TOKEN,
+        chatId,
+        choice === "on" ? "Bot updates are on - you'll hear about new features. Your AQI alerts are unaffected." : "Bot updates are off. You'll still get your AQI alerts.",
+      );
+      break;
+    }
+
+    case "/announce": {
+      if (!isAdminChat(env, chatId)) {
+        await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, welcomeMessage(env));
+        break;
+      }
+      await handleAnnounce(env, chatId, args, message.text);
       break;
     }
 

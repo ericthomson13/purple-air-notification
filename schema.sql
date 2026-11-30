@@ -88,3 +88,15 @@ CREATE TABLE IF NOT EXISTS points_snapshots (
 );
 
 CREATE INDEX IF NOT EXISTS idx_points_snapshots_created ON points_snapshots(created_at);
+
+-- Per-chat preferences (one row per chat that has changed a setting, absent =
+-- defaults). min_aqi: only alert when the highest AQI boundary crossed is at
+-- or above this (50/100/150/200/300, where 50 = every boundary, the original
+-- behavior). announcements: 1 = receives operator announcements (/announce),
+-- 0 = opted out via /updates off.
+CREATE TABLE IF NOT EXISTS chat_settings (
+  chat_id INTEGER PRIMARY KEY,
+  min_aqi INTEGER NOT NULL DEFAULT 50,
+  announcements INTEGER NOT NULL DEFAULT 1,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
