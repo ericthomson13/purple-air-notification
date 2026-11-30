@@ -53,3 +53,12 @@ CREATE TABLE IF NOT EXISTS sensor_reports (
 
 CREATE INDEX IF NOT EXISTS idx_sensor_reports_chat_location_created
   ON sensor_reports(chat_id, location_id, created_at);
+
+-- Tiny key/value store for operational state that must survive between
+-- scheduled runs (e.g. when we last paged the admin about running out of
+-- PurpleAir points, so a 10-minute cron doesn't re-page every run).
+CREATE TABLE IF NOT EXISTS app_state (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);

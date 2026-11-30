@@ -4,12 +4,25 @@ import {
   countAllSubscriptions,
   countDistinctSubscribers,
   countLocations,
+  getAppState,
+  getPollingSignals,
   listLocations,
   listLocationSlugs,
   listSubscriptionsForLocation,
   purgeOldReadings,
+  setAppState,
 } from "./db";
-import { checkAndHealErratic, checkAndHealFlatline, refreshLocationReading, SensorDivergenceError } from "./purpleair";
+import { shouldPollNow, VOLATILITY_WINDOW_MIN } from "./polling";
+import {
+  checkAndHealErratic,
+  checkAndHealFlatline,
+  fetchSensorReadingsBatch,
+  PURPLEAIR_OUT_OF_POINTS_STATUS,
+  PurpleAirApiError,
+  refreshLocationReading,
+  SensorDivergenceError,
+  type PrefetchedReading,
+} from "./purpleair";
 import { formatAlert, sendTelegramMessage, type TelegramUpdate } from "./telegram";
 import type { Env } from "./types";
 
@@ -66,8 +79,64 @@ async function handleAddLocation(request: Request, env: Env): Promise<Response> 
   return new Response("created", { status: 201 });
 }
 
+// Don't re-page the operator about the same exhausted balance every poll.
+const OUT_OF_POINTS_ALERT_KEY = "purpleair_out_of_points_alert";
+const OUT_OF_POINTS_ALERT_COOLDOWN_MIN = 24 * 60;
+
+async function alertOutOfPoints(env: Env, err: PurpleAirApiError): Promise<void> {
+  console.error("PurpleAir API is out of points - skipping this poll:", err);
+  try {
+    const last = await getAppState(env.DB, OUT_OF_POINTS_ALERT_KEY);
+    if (last && last.ageMinutes < OUT_OF_POINTS_ALERT_COOLDOWN_MIN) return;
+    // Record first: if the Telegram send fails we'd rather miss one page than
+    // spam every 10 minutes.
+    await setAppState(env.DB, OUT_OF_POINTS_ALERT_KEY, new Date().toISOString());
+    await notifyAdmin(
+      env,
+      null,
+      `🚨 PurpleAir API is out of points (${err.message}). Polling is paused until you add points at develop.purpleair.com - ` +
+        `no AQI updates or alerts will go out until then. (This alert repeats at most once a day.)`,
+    );
+  } catch (alertErr) {
+    console.error("Failed to send out-of-points alert:", alertErr);
+  }
+}
+
+// Entry point for the 10-minute cron. The cron itself is cheap; PurpleAir
+// API points are not, so this decides whether the fleet is due for a poll
+// given how volatile conditions currently are (see src/polling.ts).
+export async function pollIfDue(env: Env): Promise<void> {
+  const signals = await getPollingSignals(env.DB, VOLATILITY_WINDOW_MIN);
+  const { poll, intervalMin } = shouldPollNow(signals);
+  if (!poll) {
+    console.log(
+      `Skipping poll: ${signals.minutesSincePoll?.toFixed(1)} min since last poll, interval is ${intervalMin} min ` +
+        `(max AQI range ${signals.maxAqiRange}, elevated=${signals.anyElevated}, levelChange=${signals.anyLevelChange})`,
+    );
+    return;
+  }
+  await pollLocations(env);
+}
+
 export async function pollLocations(env: Env): Promise<void> {
   const { results: locations } = await listLocations(env.DB);
+
+  // One batched PurpleAir call for every location's sensor. If the account
+  // is out of points there's no point trying anything else this run.
+  let prefetched = new Map<number, PrefetchedReading>();
+  try {
+    prefetched = await fetchSensorReadingsBatch(
+      locations.map((l) => l.sensor_index),
+      env.PURPLEAIR_API_KEY,
+    );
+  } catch (err) {
+    if (err instanceof PurpleAirApiError && err.status === PURPLEAIR_OUT_OF_POINTS_STATUS) {
+      await alertOutOfPoints(env, err);
+      return;
+    }
+    // Anything else (5xx, network): fall back to per-location fetches below.
+    console.error("Batched PurpleAir fetch failed, falling back to per-location fetches:", err);
+  }
 
   for (const location of locations) {
     try {
@@ -77,7 +146,7 @@ export async function pollLocations(env: Env): Promise<void> {
         levelIdx: newLevelIdx,
         past,
         swappedTo,
-      } = await refreshLocationReading(env.DB, location, env.PURPLEAIR_API_KEY);
+      } = await refreshLocationReading(env.DB, location, env.PURPLEAIR_API_KEY, prefetched.get(location.sensor_index));
 
       if (previousLevelIdx !== null && previousLevelIdx !== newLevelIdx) {
         const { results: subs } = await listSubscriptionsForLocation(env.DB, location.id);
@@ -144,6 +213,11 @@ export async function pollLocations(env: Env): Promise<void> {
           `🚨 ${location.name} (${location.slug})'s sensor ${location.sensor_index} is reporting inconsistent data (its A/B channels disagree) ` +
             `and no healthy sensor was found nearby to switch to automatically. This needs a manual look.`,
         );
+      } else if (err instanceof PurpleAirApiError && err.status === PURPLEAIR_OUT_OF_POINTS_STATUS) {
+        // Ran out mid-run (e.g. a self-heal search or fallback fetch) - stop
+        // rather than burning through the remaining locations.
+        await alertOutOfPoints(env, err);
+        break;
       } else {
         console.error(`Failed to poll location ${location.slug}:`, err);
       }
@@ -205,7 +279,7 @@ export default {
     if (controller.cron === WEEKLY_DIGEST_CRON) {
       ctx.waitUntil(sendWeeklySubscriberDigest(env));
     } else {
-      ctx.waitUntil(pollLocations(env));
+      ctx.waitUntil(pollIfDue(env));
     }
   },
 };

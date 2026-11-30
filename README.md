@@ -15,8 +15,12 @@ Just want to subscribe rather than run this yourself? See
 
 - A [Cloudflare Worker](https://developers.cloudflare.com/workers/) runs on a
   [Cron Trigger](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
-  every 10 minutes. It fetches the latest PM2.5 reading for each registered
-  location from the PurpleAir API, applies the [EPA/Barkjohn correction](https://amt.copernicus.org/articles/14/4617/2021/)
+  every 10 minutes, but only actually polls when due: every 30 min when air is calm and Good
+  everywhere, 20 min if any location is above Good or moving, and 10 min on a big
+  AQI swing or recent level change (`src/polling.ts`) - this conserves PurpleAir API
+  points. It fetches the latest PM2.5 reading for every registered location in one
+  batched PurpleAir call, and DMs the admin (at most daily) if the account runs out
+  of points (HTTP 402), applies the [EPA/Barkjohn correction](https://amt.copernicus.org/articles/14/4617/2021/)
   (raw PurpleAir PM2.5 reads high, especially in smoke, and needs correcting
   before it's a real AQI), and converts it to AQI using the
   [2024-revised EPA breakpoints](https://www.epa.gov/system/files/documents/2024-02/pm-naaqs-air-quality-index-fact-sheet.pdf).
@@ -37,7 +41,7 @@ Just want to subscribe rather than run this yourself? See
 - Anyone can add a new location themselves with `/addlocation`, no admin
   required — see [Adding a location](#8-add-a-location). To keep PurpleAir
   API usage bounded (the scheduled poll fetches *every* registered location
-  every 10 minutes, forever, regardless of how many people subscribe to
+  every 10-30 minutes, forever, regardless of how many people subscribe to
   each one), total locations are capped at 50 (`MAX_LOCATIONS` in
   `src/commands.ts`).
 - Whenever a reported AQI is 100 or higher, replies include a direct link

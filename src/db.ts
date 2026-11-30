@@ -169,3 +169,52 @@ export function insertSensorReport(
     .bind(report.locationId, report.chatId, report.status, report.resolution)
     .run();
 }
+
+export async function getAppState(db: D1Database, key: string): Promise<{ value: string; ageMinutes: number } | null> {
+  const row = await db
+    .prepare("SELECT value, (julianday('now') - julianday(updated_at)) * 1440 AS age FROM app_state WHERE key = ?")
+    .bind(key)
+    .first<{ value: string; age: number }>();
+  return row ? { value: row.value, ageMinutes: row.age } : null;
+}
+
+export function setAppState(db: D1Database, key: string, value: string) {
+  return db
+    .prepare(
+      `INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, datetime('now'))
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+    )
+    .bind(key, value)
+    .run();
+}
+
+// Fleet-wide signals for adaptive poll scheduling (see src/polling.ts):
+// minutes since any location was last refreshed, whether any location is
+// currently above "Good", and the biggest AQI swing / any level change over
+// the last `windowMinutes` of readings_history.
+export async function getPollingSignals(db: D1Database, windowMinutes: number) {
+  const fleet = await db
+    .prepare(
+      `SELECT (julianday('now') - julianday(MAX(last_checked_at))) * 1440 AS minutes_since_poll,
+              COALESCE(MAX(CASE WHEN last_level > 0 THEN 1 ELSE 0 END), 0) AS elevated
+       FROM locations`,
+    )
+    .first<{ minutes_since_poll: number | null; elevated: number }>();
+  const recent = await db
+    .prepare(
+      `SELECT COALESCE(MAX(r), 0) AS max_range, COALESCE(MAX(changed), 0) AS any_level_change FROM (
+         SELECT MAX(aqi) - MIN(aqi) AS r, CASE WHEN MAX(level) != MIN(level) THEN 1 ELSE 0 END AS changed
+         FROM readings_history
+         WHERE checked_at >= datetime('now', '-' || ? || ' minutes')
+         GROUP BY location_id
+       )`,
+    )
+    .bind(windowMinutes)
+    .first<{ max_range: number; any_level_change: number }>();
+  return {
+    minutesSincePoll: fleet?.minutes_since_poll ?? null,
+    anyElevated: (fleet?.elevated ?? 0) === 1,
+    maxAqiRange: recent?.max_range ?? 0,
+    anyLevelChange: (recent?.any_level_change ?? 0) === 1,
+  };
+}

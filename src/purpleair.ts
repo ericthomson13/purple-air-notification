@@ -102,6 +102,34 @@ function channelsDiverge(pm25A: number, pm25B: number): boolean {
   return hi > CHANNEL_DIVERGENCE_MIN_PM25 && hi / Math.max(lo, 0.1) > CHANNEL_DIVERGENCE_RATIO;
 }
 
+// Thrown for any non-2xx PurpleAir response. Carries the HTTP status so
+// callers can tell "out of API points" (402) from a transient hiccup, and
+// keeps the message to one short line - the raw JSON body is multi-line and
+// gets truncated in the Cloudflare logs dashboard, hiding the actual cause.
+export class PurpleAirApiError extends Error {
+  constructor(
+    public readonly status: number,
+    detail: string,
+  ) {
+    super(`PurpleAir API error ${status}: ${detail}`);
+    this.name = "PurpleAirApiError";
+  }
+}
+
+async function purpleAirApiError(res: Response): Promise<PurpleAirApiError> {
+  const body = await res.text();
+  let detail = body.replace(/\s+/g, " ").slice(0, 300);
+  try {
+    const parsed = JSON.parse(body) as { error?: string; description?: string };
+    if (parsed.error || parsed.description) detail = [parsed.error, parsed.description].filter(Boolean).join(" - ");
+  } catch {
+    // Not JSON - the truncated raw body above is the best we have.
+  }
+  return new PurpleAirApiError(res.status, detail);
+}
+
+export const PURPLEAIR_OUT_OF_POINTS_STATUS = 402;
+
 // Thrown instead of returning a bogus AQI when a sensor's A/B channels
 // disagree too much to trust their average. Carries the sensor's own
 // coordinates (from PurpleAir, not the location row - which isn't always
@@ -133,20 +161,17 @@ export interface SensorReading {
 
 const MAX_STALE_SECONDS = 60 * 60; // 1 hour
 
-export async function fetchSensorReading(sensorIndex: number, apiKey: string): Promise<SensorReading> {
-  const url = `https://api.purpleair.com/v1/sensors/${sensorIndex}?fields=${FIELDS}`;
-  const res = await fetch(url, { headers: { "X-API-Key": apiKey } });
+type RawSensor = PurpleAirSensorResponse["sensor"];
 
-  if (!res.ok) {
-    throw new Error(`PurpleAir API error ${res.status}: ${await res.text()}`);
-  }
-
-  const data = (await res.json()) as PurpleAirSensorResponse;
-  const s = data.sensor;
-
+// Validates one sensor's raw fields and turns them into a SensorReading.
+// Shared by the single-sensor endpoint and the batched list endpoint, so both
+// apply identical missing-field / A-B divergence / staleness rules. The list
+// endpoint reports a missing channel as null (the per-sensor one omits it),
+// hence `== null` rather than `=== undefined`.
+function parseSensorReading(sensorIndex: number, s: RawSensor): SensorReading {
   const pm25A = s["pm2.5_cf_1_a"];
   const pm25B = s["pm2.5_cf_1_b"];
-  if (pm25A === undefined || pm25B === undefined || s.humidity === undefined || s.temperature === undefined || s.last_seen === undefined) {
+  if (pm25A == null || pm25B == null || s.humidity == null || s.temperature == null || s.last_seen == null) {
     throw new Error(`PurpleAir sensor ${sensorIndex} is missing required fields`);
   }
 
@@ -175,6 +200,57 @@ export async function fetchSensorReading(sensorIndex: number, apiKey: string): P
   };
 }
 
+export async function fetchSensorReading(sensorIndex: number, apiKey: string): Promise<SensorReading> {
+  const url = `https://api.purpleair.com/v1/sensors/${sensorIndex}?fields=${FIELDS}`;
+  const res = await fetch(url, { headers: { "X-API-Key": apiKey } });
+
+  if (!res.ok) {
+    throw await purpleAirApiError(res);
+  }
+
+  const data = (await res.json()) as PurpleAirSensorResponse;
+  return parseSensorReading(sensorIndex, data.sensor);
+}
+
+// Result of a batched fetch for one sensor: its reading, or the error that
+// fetchSensorReading would have thrown for it (so divergence self-heal etc.
+// still sees the same error types).
+export type PrefetchedReading = SensorReading | Error;
+
+// Fetches many sensors in ONE PurpleAir call (show_only=a,b,c) instead of one
+// call each. The API charges a base cost per call plus per-row/field costs, so
+// batching the whole fleet saves the per-call overhead and N-1 subrequests.
+// Sensors missing from the response (removed/offline for long) are simply
+// absent from the map - callers fall back to the individual endpoint for
+// those. Throws on a non-2xx response (e.g. 402 out of points).
+export async function fetchSensorReadingsBatch(sensorIndexes: number[], apiKey: string): Promise<Map<number, PrefetchedReading>> {
+  const out = new Map<number, PrefetchedReading>();
+  const unique = [...new Set(sensorIndexes)];
+  if (unique.length === 0) return out;
+
+  const url = `https://api.purpleair.com/v1/sensors?fields=${FIELDS}&show_only=${unique.join(",")}`;
+  const res = await fetch(url, { headers: { "X-API-Key": apiKey } });
+  if (!res.ok) {
+    throw await purpleAirApiError(res);
+  }
+
+  const data = (await res.json()) as PurpleAirSensorsListResponse;
+  const col = Object.fromEntries(data.fields.map((f, i) => [f, i]));
+  for (const row of data.data) {
+    const sensorIndex = row[col.sensor_index] as number;
+    const raw: RawSensor = {};
+    for (const field of FIELDS.split(",")) {
+      if (col[field] !== undefined) (raw as Record<string, unknown>)[field] = row[col[field]];
+    }
+    try {
+      out.set(sensorIndex, parseSensorReading(sensorIndex, raw));
+    } catch (err) {
+      out.set(sensorIndex, err as Error);
+    }
+  }
+  return out;
+}
+
 // When a location's sensor turns out to have diverging A/B channels (see
 // SensorDivergenceError), look for a nearby healthy replacement and, if one
 // exists, swap the location over to it and retry. Used by
@@ -187,9 +263,11 @@ async function fetchReadingWithSensorHealing(
   db: D1Database,
   location: LocationRow,
   apiKey: string,
+  prefetched?: PrefetchedReading,
 ): Promise<{ reading: SensorReading; swappedTo: NearbySensor | null }> {
   try {
-    const reading = await fetchSensorReading(location.sensor_index, apiKey);
+    if (prefetched instanceof Error) throw prefetched;
+    const reading = prefetched ?? (await fetchSensorReading(location.sensor_index, apiKey));
     return { reading, swappedTo: null };
   } catch (err) {
     if (!(err instanceof SensorDivergenceError) || err.lat === null || err.lon === null) throw err;
@@ -224,8 +302,10 @@ async function fetchReadingWithSensorHealing(
 // scheduled poll and the /subscribe command, which both want the same
 // fetch-then-persist behavior. Also returns the closest reading from
 // ~TREND_LOOKBACK_MINUTES ago (if any) so callers can report "was X ~Nm ago".
-export async function refreshLocationReading(db: D1Database, location: LocationRow, apiKey: string) {
-  const { reading, swappedTo } = await fetchReadingWithSensorHealing(db, location, apiKey);
+// `prefetched` is this location's result from a batched fetch (see
+// fetchSensorReadingsBatch); when absent, fetches the sensor individually.
+export async function refreshLocationReading(db: D1Database, location: LocationRow, apiKey: string, prefetched?: PrefetchedReading) {
+  const { reading, swappedTo } = await fetchReadingWithSensorHealing(db, location, apiKey, prefetched);
   const levelIdx = levelIndexForAqi(reading.aqi);
 
   const past = await getPastReading(db, location.id, TREND_LOOKBACK_MINUTES);
@@ -283,7 +363,7 @@ export async function findNearestSensor(lat: number, lon: number, apiKey: string
   const res = await fetch(url, { headers: { "X-API-Key": apiKey } });
 
   if (!res.ok) {
-    throw new Error(`PurpleAir API error ${res.status}: ${await res.text()}`);
+    throw await purpleAirApiError(res);
   }
 
   const data = (await res.json()) as PurpleAirSensorsListResponse;
@@ -338,7 +418,7 @@ export async function findPeerAqiReadings(lat: number, lon: number, apiKey: stri
   const res = await fetch(url, { headers: { "X-API-Key": apiKey } });
 
   if (!res.ok) {
-    throw new Error(`PurpleAir API error ${res.status}: ${await res.text()}`);
+    throw await purpleAirApiError(res);
   }
 
   const data = (await res.json()) as PurpleAirSensorsListResponse;
@@ -443,7 +523,7 @@ async function fetchSensorHistory(sensorIndex: number, apiKey: string, lookbackS
   const res = await fetch(url, { headers: { "X-API-Key": apiKey } });
 
   if (!res.ok) {
-    throw new Error(`PurpleAir API error ${res.status}: ${await res.text()}`);
+    throw await purpleAirApiError(res);
   }
 
   const data = (await res.json()) as PurpleAirHistoryResponse;

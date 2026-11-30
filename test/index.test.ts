@@ -1,7 +1,7 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addLocation, addSubscription, getLocationBySlug, insertReadingHistory } from "../src/db";
-import worker, { pollLocations, sendWeeklySubscriberDigest } from "../src/index";
+import worker, { pollIfDue, pollLocations, sendWeeklySubscriberDigest } from "../src/index";
 import type { Env } from "../src/types";
 
 function sensorResponse(pm25: number, humidity = 40, temperature = 20) {
@@ -78,6 +78,29 @@ function peerHistoryResponse(rows: Array<{ pm25A: number; pm25B: number }>) {
     }),
     { status: 200 },
   );
+}
+
+// Batched-poll response (GET /v1/sensors?show_only=...) for the given sensors.
+function batchResponse(rows: Array<{ sensorIndex: number; pm25A: number; pm25B?: number | null; lat?: number; lon?: number }>) {
+  const now = Math.floor(Date.now() / 1000);
+  return new Response(
+    JSON.stringify({
+      fields: ["sensor_index", "pm2.5_cf_1_a", "pm2.5_cf_1_b", "humidity", "temperature", "last_seen", "name", "latitude", "longitude"],
+      data: rows.map((r) => [r.sensorIndex, r.pm25A, r.pm25B === undefined ? r.pm25A : r.pm25B, 40, 20, now - 60, "Mock", r.lat ?? 40, r.lon ?? -105]),
+    }),
+    { status: 200 },
+  );
+}
+
+function outOfPointsResponse() {
+  return new Response(
+    JSON.stringify({ error: "PaymentRequiredError", description: "Payment is required to make this api call. Current balance is -152 points." }),
+    { status: 402 },
+  );
+}
+
+function urlOf(input: RequestInfo | URL): string {
+  return typeof input === "string" ? input : input instanceof URL ? input.toString() : (input as Request).url;
 }
 
 function telegramSends(fn: ReturnType<typeof vi.fn>): Array<{ chatId: number; text: string }> {
@@ -484,7 +507,7 @@ describe("pollLocations", () => {
 
     const listSearchCalls = fn.mock.calls.filter((call: any[]) => {
       const url = typeof call[0] === "string" ? call[0] : (call[0] as any).url ?? call[0];
-      return String(url).includes("/v1/sensors?");
+      return String(url).includes("/v1/sensors?") && !String(url).includes("show_only");
     });
     expect(listSearchCalls).toHaveLength(1); // only the divergence replacement search - never a separate peer search
 
@@ -644,9 +667,14 @@ describe("scheduled() cron branching", () => {
   });
 
   it("runs the AQI poll (not the digest) on any other cron", async () => {
+    await env.DB.batch([env.DB.prepare("DELETE FROM readings_history"), env.DB.prepare("DELETE FROM subscriptions"), env.DB.prepare("DELETE FROM locations")]);
     const location = await makeLocation("cron-poll-co", 40, 0);
+    // Due for a poll: last checked well over the longest (calm) interval ago.
+    await env.DB.prepare("UPDATE locations SET last_checked_at = datetime('now', '-45 minutes') WHERE id = ?").bind(location.id).run();
     await addSubscription(env.DB, 801, location.id);
-    const fn = vi.fn().mockImplementation(async () => sensorResponse(120));
+    const fn = vi.fn().mockImplementation(async (input: RequestInfo | URL) =>
+      urlOf(input).includes("show_only") ? batchResponse([{ sensorIndex: location.sensor_index, pm25A: 120 }]) : sensorResponse(120),
+    );
     vi.stubGlobal("fetch", fn);
 
     const ctx = createExecutionContext();
@@ -655,5 +683,152 @@ describe("scheduled() cron branching", () => {
 
     expect(telegramSends(fn).some((s) => s.text.includes("risen above"))).toBe(true);
     expect(telegramSends(fn).some((s) => s.text.includes("subscriptions:"))).toBe(false);
+  });
+});
+
+describe("pollLocations batching", () => {
+  beforeEach(async () => {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM readings_history"),
+      env.DB.prepare("DELETE FROM subscriptions"),
+      env.DB.prepare("DELETE FROM locations"),
+      env.DB.prepare("DELETE FROM app_state"),
+    ]);
+  });
+
+  it("fetches every location's sensor in a single PurpleAir call", async () => {
+    const a = await makeLocation("batch-a-co", 0, 0);
+    const b = await makeLocation("batch-b-co", 0, 0);
+    const c = await makeLocation("batch-c-co", 0, 0);
+    const fn = vi.fn().mockImplementation(async () =>
+      batchResponse([
+        { sensorIndex: a.sensor_index, pm25A: 5 },
+        { sensorIndex: b.sensor_index, pm25A: 6 },
+        { sensorIndex: c.sensor_index, pm25A: 7 },
+      ]),
+    );
+    vi.stubGlobal("fetch", fn);
+
+    await pollLocations(testEnv());
+
+    const purpleAirCalls = fn.mock.calls.filter(([input]: any[]) => urlOf(input).includes("purpleair.com"));
+    expect(purpleAirCalls).toHaveLength(1);
+    const url = urlOf(purpleAirCalls[0][0]);
+    expect(url).toContain("show_only=");
+    for (const l of [a, b, c]) expect(url).toContain(String(l.sensor_index));
+    for (const slug of ["batch-a-co", "batch-b-co", "batch-c-co"]) {
+      expect((await getLocationBySlug(env.DB, slug))?.last_aqi).not.toBeNull();
+    }
+  });
+
+  it("falls back to an individual fetch for a sensor missing from the batch response", async () => {
+    const a = await makeLocation("batch-present-co", 0, 0);
+    const b = await makeLocation("batch-missing-co", 0, 0);
+    const fn = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = urlOf(input);
+      if (url.includes("show_only")) return batchResponse([{ sensorIndex: a.sensor_index, pm25A: 5 }]);
+      if (url.includes(`/v1/sensors/${b.sensor_index}?`)) return sensorResponse(5);
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fn);
+
+    await pollLocations(testEnv());
+
+    expect(fn.mock.calls.some(([input]: any[]) => urlOf(input).includes(`/v1/sensors/${b.sensor_index}?`))).toBe(true);
+    expect((await getLocationBySlug(env.DB, "batch-missing-co"))?.last_aqi).not.toBeNull();
+  });
+
+  it("isolates a bad sensor in the batch (one diverging sensor doesn't fail the others)", async () => {
+    const good = await makeLocation("batch-good-co", 0, 0);
+    const bad = await makeLocation("batch-bad-co", 0, null);
+    const fn = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = urlOf(input);
+      if (url.includes("show_only")) {
+        return batchResponse([
+          { sensorIndex: good.sensor_index, pm25A: 5 },
+          { sensorIndex: bad.sensor_index, pm25A: 4593, pm25B: 3 },
+        ]);
+      }
+      // divergence replacement search: nothing nearby
+      return new Response(JSON.stringify({ fields: ["sensor_index"], data: [] }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fn);
+
+    await pollLocations(testEnv());
+
+    expect((await getLocationBySlug(env.DB, "batch-good-co"))?.last_aqi).not.toBeNull();
+    expect((await getLocationBySlug(env.DB, "batch-bad-co"))?.last_aqi).toBeNull();
+  });
+
+  it("DMs the admin and stops when PurpleAir returns 402 (out of points)", async () => {
+    await makeLocation("oop-a-co", 0, 0);
+    await makeLocation("oop-b-co", 0, 0);
+    const fn = vi.fn().mockImplementation(async (input: RequestInfo | URL) =>
+      urlOf(input).includes("purpleair.com") ? outOfPointsResponse() : new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fn);
+
+    await pollLocations(testEnv({ ADMIN_CHAT_ID: "999" }));
+
+    const purpleAirCalls = fn.mock.calls.filter(([input]: any[]) => urlOf(input).includes("purpleair.com"));
+    expect(purpleAirCalls).toHaveLength(1); // gave up after the batch - no per-location retries
+    const sends = telegramSends(fn);
+    expect(sends).toHaveLength(1);
+    expect(sends[0].chatId).toBe(999);
+    expect(sends[0].text).toContain("out of points");
+    expect(sends[0].text).toContain("PaymentRequiredError");
+  });
+
+  it("only pages the admin about 402 once per day", async () => {
+    await makeLocation("oop-repeat-co", 0, 0);
+    const fn = vi.fn().mockImplementation(async (input: RequestInfo | URL) =>
+      urlOf(input).includes("purpleair.com") ? outOfPointsResponse() : new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fn);
+
+    await pollLocations(testEnv({ ADMIN_CHAT_ID: "999" }));
+    await pollLocations(testEnv({ ADMIN_CHAT_ID: "999" }));
+    expect(telegramSends(fn)).toHaveLength(1);
+
+    // Cooldown elapsed -> pages again.
+    await env.DB.prepare("UPDATE app_state SET updated_at = datetime('now', '-25 hours')").run();
+    await pollLocations(testEnv({ ADMIN_CHAT_ID: "999" }));
+    expect(telegramSends(fn)).toHaveLength(2);
+  });
+});
+
+describe("pollIfDue (adaptive polling)", () => {
+  beforeEach(async () => {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM readings_history"),
+      env.DB.prepare("DELETE FROM subscriptions"),
+      env.DB.prepare("DELETE FROM locations"),
+    ]);
+  });
+
+  it("skips when calm and polled recently, polls once the calm interval has elapsed", async () => {
+    const loc = await makeLocation("adaptive-co", 20, 0);
+    const fn = vi.fn().mockImplementation(async () => batchResponse([{ sensorIndex: loc.sensor_index, pm25A: 5 }]));
+    vi.stubGlobal("fetch", fn);
+
+    await env.DB.prepare("UPDATE locations SET last_checked_at = datetime('now', '-10 minutes') WHERE id = ?").bind(loc.id).run();
+    await pollIfDue(testEnv());
+    expect(fn).not.toHaveBeenCalled();
+
+    await env.DB.prepare("UPDATE locations SET last_checked_at = datetime('now', '-30 minutes') WHERE id = ?").bind(loc.id).run();
+    await pollIfDue(testEnv());
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it("polls at the fast cadence when recent readings were volatile", async () => {
+    const loc = await makeLocation("adaptive-volatile-co", 20, 0);
+    await insertReadingHistory(env.DB, loc.id, 20, 0);
+    await insertReadingHistory(env.DB, loc.id, 45, 0);
+    await env.DB.prepare("UPDATE locations SET last_checked_at = datetime('now', '-10 minutes') WHERE id = ?").bind(loc.id).run();
+    const fn = vi.fn().mockImplementation(async () => batchResponse([{ sensorIndex: loc.sensor_index, pm25A: 5 }]));
+    vi.stubGlobal("fetch", fn);
+
+    await pollIfDue(testEnv());
+    expect(fn).toHaveBeenCalledTimes(1);
   });
 });
