@@ -1,7 +1,7 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addLocation, addSubscription, getLocationBySlug, insertReadingHistory } from "../src/db";
-import worker, { pollIfDue, pollLocations, sendWeeklySubscriberDigest } from "../src/index";
+import worker, { checkPointsBalance, pollIfDue, pollLocations, sendWeeklySubscriberDigest } from "../src/index";
 import type { Env } from "../src/types";
 
 function sensorResponse(pm25: number, humidity = 40, temperature = 20) {
@@ -90,6 +90,10 @@ function batchResponse(rows: Array<{ sensorIndex: number; pm25A: number; pm25B?:
     }),
     { status: 200 },
   );
+}
+
+function batchCalls(fn: ReturnType<typeof vi.fn>): number {
+  return fn.mock.calls.filter(([input]: any[]) => urlOf(input).includes("show_only")).length;
 }
 
 function outOfPointsResponse() {
@@ -711,7 +715,7 @@ describe("pollLocations batching", () => {
 
     await pollLocations(testEnv());
 
-    const purpleAirCalls = fn.mock.calls.filter(([input]: any[]) => urlOf(input).includes("purpleair.com"));
+    const purpleAirCalls = fn.mock.calls.filter(([input]: any[]) => urlOf(input).includes("purpleair.com") && !urlOf(input).includes("/v1/organization"));
     expect(purpleAirCalls).toHaveLength(1);
     const url = urlOf(purpleAirCalls[0][0]);
     expect(url).toContain("show_only=");
@@ -813,11 +817,11 @@ describe("pollIfDue (adaptive polling)", () => {
 
     await env.DB.prepare("UPDATE locations SET last_checked_at = datetime('now', '-10 minutes') WHERE id = ?").bind(loc.id).run();
     await pollIfDue(testEnv());
-    expect(fn).not.toHaveBeenCalled();
+    expect(batchCalls(fn)).toBe(0);
 
     await env.DB.prepare("UPDATE locations SET last_checked_at = datetime('now', '-30 minutes') WHERE id = ?").bind(loc.id).run();
     await pollIfDue(testEnv());
-    expect(fn).toHaveBeenCalledTimes(1);
+    expect(batchCalls(fn)).toBe(1);
   });
 
   it("polls at the fast cadence when recent readings were volatile", async () => {
@@ -829,6 +833,58 @@ describe("pollIfDue (adaptive polling)", () => {
     vi.stubGlobal("fetch", fn);
 
     await pollIfDue(testEnv());
-    expect(fn).toHaveBeenCalledTimes(1);
+    expect(batchCalls(fn)).toBe(1);
+  });
+});
+
+describe("checkPointsBalance", () => {
+  beforeEach(async () => {
+    await env.DB.prepare("DELETE FROM app_state").run();
+  });
+
+  function stubBalance(points: number | null) {
+    const fn = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = urlOf(input);
+      if (url.includes("/v1/organization")) {
+        return points === null
+          ? new Response("boom", { status: 500 })
+          : new Response(JSON.stringify({ remaining_points: points, consumption_rate: 0 }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fn);
+    return fn;
+  }
+
+  it("stays quiet when the balance is healthy", async () => {
+    const fn = stubBalance(900_000);
+    await checkPointsBalance(testEnv({ ADMIN_CHAT_ID: "999" }));
+    expect(telegramSends(fn)).toHaveLength(0);
+  });
+
+  it("warns the admin when the balance is under the threshold, once per day", async () => {
+    const fn = stubBalance(50_000);
+    await checkPointsBalance(testEnv({ ADMIN_CHAT_ID: "999" }));
+    await checkPointsBalance(testEnv({ ADMIN_CHAT_ID: "999" }));
+    const sends = telegramSends(fn);
+    expect(sends).toHaveLength(1);
+    expect(sends[0].chatId).toBe(999);
+    expect(sends[0].text).toContain("50,000");
+  });
+
+  it("warns when the projected runway is short even if the balance looks large", async () => {
+    // Snapshot 1 day ago at 600k; now 500k -> burning 100k/day -> 5 days left.
+    await env.DB.prepare("INSERT INTO app_state (key, value, updated_at) VALUES ('purpleair_points_snapshot', '600000', datetime('now', '-1 day'))").run();
+    const fn = stubBalance(500_000);
+    await checkPointsBalance(testEnv({ ADMIN_CHAT_ID: "999" }));
+    const sends = telegramSends(fn);
+    expect(sends).toHaveLength(1);
+    expect(sends[0].text).toContain("5.0 days");
+  });
+
+  it("never throws if the balance endpoint fails", async () => {
+    const fn = stubBalance(null);
+    await expect(checkPointsBalance(testEnv({ ADMIN_CHAT_ID: "999" }))).resolves.toBeUndefined();
+    expect(telegramSends(fn)).toHaveLength(0);
   });
 });

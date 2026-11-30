@@ -16,6 +16,7 @@ import { shouldPollNow, VOLATILITY_WINDOW_MIN } from "./polling";
 import {
   checkAndHealErratic,
   checkAndHealFlatline,
+  fetchRemainingPoints,
   fetchSensorReadingsBatch,
   PURPLEAIR_OUT_OF_POINTS_STATUS,
   PurpleAirApiError,
@@ -83,6 +84,49 @@ async function handleAddLocation(request: Request, env: Env): Promise<Response> 
 const OUT_OF_POINTS_ALERT_KEY = "purpleair_out_of_points_alert";
 const OUT_OF_POINTS_ALERT_COOLDOWN_MIN = 24 * 60;
 
+// Early warning, before the 402s start: PurpleAir's balance endpoint is free,
+// so check it each poll and DM the admin (at most daily) when the balance is
+// low in absolute terms or - using our own observed burn between snapshots -
+// projected to run out within LOW_POINTS_RUNWAY_DAYS.
+export const LOW_POINTS_THRESHOLD = 100_000;
+export const LOW_POINTS_RUNWAY_DAYS = 7;
+const LOW_POINTS_ALERT_KEY = "purpleair_low_points_alert";
+const POINTS_SNAPSHOT_KEY = "purpleair_points_snapshot";
+const POINTS_SNAPSHOT_MIN_AGE_MIN = 6 * 60; // burn estimates need a real time gap
+
+export async function checkPointsBalance(env: Env): Promise<void> {
+  try {
+    const remaining = await fetchRemainingPoints(env.PURPLEAIR_API_KEY);
+
+    let runwayDays: number | null = null;
+    const snapshot = await getAppState(env.DB, POINTS_SNAPSHOT_KEY);
+    if (snapshot && snapshot.ageMinutes >= POINTS_SNAPSHOT_MIN_AGE_MIN) {
+      const burnPerDay = ((Number(snapshot.value) - remaining) / snapshot.ageMinutes) * 1440;
+      if (burnPerDay > 0) runwayDays = remaining / burnPerDay;
+    }
+    if (!snapshot || snapshot.ageMinutes >= POINTS_SNAPSHOT_MIN_AGE_MIN) {
+      await setAppState(env.DB, POINTS_SNAPSHOT_KEY, String(remaining));
+    }
+
+    const low = remaining < LOW_POINTS_THRESHOLD || (runwayDays !== null && runwayDays < LOW_POINTS_RUNWAY_DAYS);
+    if (!low) return;
+
+    const last = await getAppState(env.DB, LOW_POINTS_ALERT_KEY);
+    if (last && last.ageMinutes < OUT_OF_POINTS_ALERT_COOLDOWN_MIN) return;
+    await setAppState(env.DB, LOW_POINTS_ALERT_KEY, String(remaining));
+    await notifyAdmin(
+      env,
+      null,
+      `⚠️ PurpleAir API points are running low: ${remaining.toLocaleString("en-US")} left` +
+        (runwayDays !== null ? ` (~${Math.max(0, runwayDays).toFixed(1)} days at the current rate)` : "") +
+        `. Add points at develop.purpleair.com before polling stops. (This alert repeats at most once a day.)`,
+    );
+  } catch (err) {
+    // Purely advisory - never let it break the poll.
+    console.error("Failed to check PurpleAir points balance:", err);
+  }
+}
+
 async function alertOutOfPoints(env: Env, err: PurpleAirApiError): Promise<void> {
   console.error("PurpleAir API is out of points - skipping this poll:", err);
   try {
@@ -137,6 +181,8 @@ export async function pollLocations(env: Env): Promise<void> {
     // Anything else (5xx, network): fall back to per-location fetches below.
     console.error("Batched PurpleAir fetch failed, falling back to per-location fetches:", err);
   }
+
+  await checkPointsBalance(env);
 
   for (const location of locations) {
     try {

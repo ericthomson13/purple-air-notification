@@ -130,6 +130,17 @@ async function purpleAirApiError(res: Response): Promise<PurpleAirApiError> {
 
 export const PURPLEAIR_OUT_OF_POINTS_STATUS = 402;
 
+// Remaining API points on this key's account. /v1/organization is free (costs
+// no points), so it's safe to call every poll - even when the balance is
+// already negative.
+export async function fetchRemainingPoints(apiKey: string): Promise<number> {
+  const res = await fetch("https://api.purpleair.com/v1/organization", { headers: { "X-API-Key": apiKey } });
+  if (!res.ok) throw await purpleAirApiError(res);
+  const data = (await res.json()) as { remaining_points?: number };
+  if (typeof data.remaining_points !== "number") throw new Error("PurpleAir /v1/organization response missing remaining_points");
+  return data.remaining_points;
+}
+
 // Thrown instead of returning a bogus AQI when a sensor's A/B channels
 // disagree too much to trust their average. Carries the sensor's own
 // coordinates (from PurpleAir, not the location row - which isn't always

@@ -145,6 +145,15 @@ https://community.purpleair.com/t/about-the-purpleair-api/7145
 
 You'll get back a key that looks like a UUID. That's `PURPLEAIR_API_KEY` below.
 
+**Points & rotating the key.** PurpleAir API usage is prepaid in points. The
+Worker DMs `ADMIN_CHAT_ID` when the balance drops under 100k points (or is
+projected to run out within 7 days), and again if calls start failing with HTTP
+402. To switch to a new key (or after topping up a new one), put it in `.env`
+as `PURPLEAIR_API_KEY` and run `npm run key:rotate` - it checks the key is valid
+and funded via the free `/v1/organization` endpoint, then updates the deployed
+secret. (`npm run secrets:sync` only fills in *missing* secrets, so it won't
+replace an existing key.)
+
 ### 3. Create a Telegram bot
 
 1. Open Telegram, message [@BotFather](https://t.me/BotFather), send `/newbot`, follow the prompts.
