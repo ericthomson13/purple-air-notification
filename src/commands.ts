@@ -155,7 +155,7 @@ async function subscribeAndDescribeAqi(env: Env, chatId: number, location: Locat
     const { aqi, levelIdx, past, swappedTo } = await getFreshReading(env.DB, location, env.PURPLEAIR_API_KEY);
     const level = AQI_LEVELS[levelIdx];
     const swapNote = swappedTo
-      ? ` (Note: ${location.name}'s old PurpleAir sensor was reporting inconsistent data, so we've switched it to a nearby one: "${swappedTo.name}".)`
+      ? ` (Note: ${location.name}'s old PurpleAir sensor was reporting missing or inconsistent data, so we've switched it to a nearby one: "${swappedTo.name}".)`
       : "";
     return `Current AQI for ${location.name} is ${aqi} ${level.emoji} ${level.name}${formatPastNote(past)}.${dangerZoneNote(aqi)} (${AQI_CORRECTION_NOTE})${swapNote}`;
   } catch (err) {

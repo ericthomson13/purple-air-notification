@@ -5,6 +5,28 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions correspond to `package.json`'s version, bumped via `npm version`
 (see "Versioning & deploy notifications" in the README).
 
+## [1.1.0] - 2026-11-30
+
+### Added
+
+- **Dead-sensor self-heal.** A sensor that has been offline for 3+ hours, or
+  that doesn't report a field we need (e.g. no humidity probe), is now
+  swapped for the nearest healthy sensor automatically - the same way
+  diverging A/B channels already were. Previously these just logged an error
+  every poll, indefinitely (four of six locations had silently stopped
+  updating, some for months). Shorter blips (1-3h stale) are left alone.
+- If no healthy replacement exists, the admin is DM'd at most once a day
+  **per location** (previously a diverging sensor could page every poll).
+
+### Changed
+
+- **Cheaper polls.** PurpleAir bills per field per sensor, so polling now
+  requests only the five fields an AQI needs (dropped `name`, `latitude`,
+  `longitude`). Coordinates are fetched on demand, only when a self-heal
+  actually needs to search around a sensor.
+- Replacement-sensor search now also skips candidates with no
+  humidity/temperature, since they can't produce an AQI.
+
 ## [1.0.0] - 2026-11-30
 
 First stable release. Prompted by an incident where the PurpleAir API key ran

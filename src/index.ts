@@ -21,7 +21,7 @@ import {
   PURPLEAIR_OUT_OF_POINTS_STATUS,
   PurpleAirApiError,
   refreshLocationReading,
-  SensorDivergenceError,
+  SensorUnusableError,
   type PrefetchedReading,
 } from "./purpleair";
 import { formatAlert, sendTelegramMessage, type TelegramUpdate } from "./telegram";
@@ -211,7 +211,7 @@ export async function pollLocations(env: Env): Promise<void> {
           // a few meters apart at the same site) is routine self-maintenance,
           // not something the operator needs to be paged for. Only genuine
           // "couldn't fix this automatically" failures reach notifyAdmin -
-          // see the SensorDivergenceError handling below.
+          // see the SensorUnusableError handling below.
           const flatline = await checkAndHealFlatline(env.DB, location, env.PURPLEAIR_API_KEY, reading);
           if (flatline.outcome === "confirmed") {
             console.warn(
@@ -251,14 +251,21 @@ export async function pollLocations(env: Env): Promise<void> {
       // the one case worth paging the operator for - everything else here
       // (transient PurpleAir hiccups, a single missing field, self-heals that
       // succeeded) resolves itself or gets retried on the next poll.
-      if (err instanceof SensorDivergenceError) {
-        console.error(`Location ${location.slug}: sensor ${location.sensor_index} diverges and no healthy replacement was found nearby:`, err);
-        await notifyAdmin(
-          env,
-          location.added_by_chat_id,
-          `🚨 ${location.name} (${location.slug})'s sensor ${location.sensor_index} is reporting inconsistent data (its A/B channels disagree) ` +
-            `and no healthy sensor was found nearby to switch to automatically. This needs a manual look.`,
-        );
+      if (err instanceof SensorUnusableError) {
+        console.error(`Location ${location.slug}: sensor ${location.sensor_index} is unusable and no healthy replacement was found nearby:`, err);
+        // Per-location daily cooldown: this persists poll after poll until a
+        // human fixes it, and must not page every 10-30 minutes.
+        const key = `sensor_unusable_alert:${location.slug}`;
+        const last = await getAppState(env.DB, key);
+        if (!last || last.ageMinutes >= OUT_OF_POINTS_ALERT_COOLDOWN_MIN) {
+          await setAppState(env.DB, key, location.sensor_index.toString());
+          await notifyAdmin(
+            env,
+            location.added_by_chat_id,
+            `🚨 ${location.name} (${location.slug})'s sensor ${location.sensor_index} is unusable (${err.message}) ` +
+              `and no healthy sensor was found nearby to switch to automatically. This needs a manual look. (Repeats at most once a day.)`,
+          );
+        }
       } else if (err instanceof PurpleAirApiError && err.status === PURPLEAIR_OUT_OF_POINTS_STATUS) {
         // Ran out mid-run (e.g. a self-heal search or fallback fetch) - stop
         // rather than burning through the remaining locations.

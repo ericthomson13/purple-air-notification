@@ -12,7 +12,13 @@ export const TREND_LOOKBACK_MINUTES = 30;
 // location on its own 10-min cadence regardless.
 const SUBSCRIBE_FRESHNESS_MINUTES = 5;
 
-const FIELDS = "pm2.5_cf_1_a,pm2.5_cf_1_b,humidity,temperature,last_seen,name,latitude,longitude";
+// PurpleAir bills per field per sensor row, so the fields requested on every
+// poll are only what an AQI needs. Coordinates (and names) are only needed on
+// rare self-heal paths and are fetched on demand - see fetchSensorCoords.
+const FIELDS = "pm2.5_cf_1_a,pm2.5_cf_1_b,humidity,temperature,last_seen";
+// The individual endpoint is used rarely (fallback, /subscribe validation), so
+// it keeps coordinates to avoid a second call there.
+const FIELDS_WITH_COORDS = `${FIELDS},latitude,longitude`;
 
 interface PurpleAirSensorResponse {
   sensor: {
@@ -141,18 +147,38 @@ export async function fetchRemainingPoints(apiKey: string): Promise<number> {
   return data.remaining_points;
 }
 
-// Thrown instead of returning a bogus AQI when a sensor's A/B channels
-// disagree too much to trust their average. Carries the sensor's own
-// coordinates (from PurpleAir, not the location row - which isn't always
-// populated) so callers can search for a nearby replacement.
-export class SensorDivergenceError extends Error {
+// A sensor that can't give a trustworthy reading right now, in a way that
+// warrants looking for a replacement: diverging A/B channels, or it's gone
+// (offline for hours / missing required fields). Carries whatever coordinates
+// we already know (possibly null - polling doesn't request them anymore) so
+// callers can search for a nearby replacement.
+export class SensorUnusableError extends Error {
   constructor(
+    message: string,
     public readonly sensorIndex: number,
     public readonly lat: number | null,
     public readonly lon: number | null,
   ) {
-    super(`PurpleAir sensor ${sensorIndex} has diverging A/B channels - reading is unreliable`);
+    super(message);
+    this.name = "SensorUnusableError";
+  }
+}
+
+// Thrown instead of returning a bogus AQI when a sensor's A/B channels
+// disagree too much to trust their average.
+export class SensorDivergenceError extends SensorUnusableError {
+  constructor(sensorIndex: number, lat: number | null, lon: number | null) {
+    super(`PurpleAir sensor ${sensorIndex} has diverging A/B channels - reading is unreliable`, sensorIndex, lat, lon);
     this.name = "SensorDivergenceError";
+  }
+}
+
+// A sensor that's offline (last seen hours ago) or doesn't report a field we
+// need (e.g. a sensor with no humidity probe) - can't be fixed by waiting.
+export class SensorUnavailableError extends SensorUnusableError {
+  constructor(message: string, sensorIndex: number, lat: number | null, lon: number | null) {
+    super(message, sensorIndex, lat, lon);
+    this.name = "SensorUnavailableError";
   }
 }
 
@@ -171,6 +197,10 @@ export interface SensorReading {
 }
 
 const MAX_STALE_SECONDS = 60 * 60; // 1 hour
+// A reading older than MAX_STALE_SECONDS is rejected, but a sensor that's
+// only been quiet for a little while is often just a blip - only once it's
+// been gone this long do we treat it as dead and swap it for a neighbor.
+const SENSOR_DEAD_SECONDS = 3 * 60 * 60;
 
 type RawSensor = PurpleAirSensorResponse["sensor"];
 
@@ -183,7 +213,7 @@ function parseSensorReading(sensorIndex: number, s: RawSensor): SensorReading {
   const pm25A = s["pm2.5_cf_1_a"];
   const pm25B = s["pm2.5_cf_1_b"];
   if (pm25A == null || pm25B == null || s.humidity == null || s.temperature == null || s.last_seen == null) {
-    throw new Error(`PurpleAir sensor ${sensorIndex} is missing required fields`);
+    throw new SensorUnavailableError(`PurpleAir sensor ${sensorIndex} is missing required fields`, sensorIndex, s.latitude ?? null, s.longitude ?? null);
   }
 
   if (channelsDiverge(pm25A, pm25B)) {
@@ -194,7 +224,9 @@ function parseSensorReading(sensorIndex: number, s: RawSensor): SensorReading {
   const staleSeconds = Math.floor(Date.now() / 1000) - s.last_seen;
 
   if (staleSeconds > MAX_STALE_SECONDS) {
-    throw new Error(`PurpleAir sensor ${sensorIndex} data is stale (${Math.round(staleSeconds / 60)} min old)`);
+    const message = `PurpleAir sensor ${sensorIndex} data is stale (${Math.round(staleSeconds / 60)} min old)`;
+    if (staleSeconds > SENSOR_DEAD_SECONDS) throw new SensorUnavailableError(message, sensorIndex, s.latitude ?? null, s.longitude ?? null);
+    throw new Error(message);
   }
 
   const aqi = calcAqi(pm25CfAtmAvg, s.humidity, s.temperature);
@@ -212,7 +244,7 @@ function parseSensorReading(sensorIndex: number, s: RawSensor): SensorReading {
 }
 
 export async function fetchSensorReading(sensorIndex: number, apiKey: string): Promise<SensorReading> {
-  const url = `https://api.purpleair.com/v1/sensors/${sensorIndex}?fields=${FIELDS}`;
+  const url = `https://api.purpleair.com/v1/sensors/${sensorIndex}?fields=${FIELDS_WITH_COORDS}`;
   const res = await fetch(url, { headers: { "X-API-Key": apiKey } });
 
   if (!res.ok) {
@@ -221,6 +253,22 @@ export async function fetchSensorReading(sensorIndex: number, apiKey: string): P
 
   const data = (await res.json()) as PurpleAirSensorResponse;
   return parseSensorReading(sensorIndex, data.sensor);
+}
+
+// A sensor's own coordinates, fetched on demand (they're no longer part of the
+// per-poll fields). Used by the self-heal paths to search around the sensor.
+export async function fetchSensorCoords(sensorIndex: number, apiKey: string): Promise<{ lat: number; lon: number } | null> {
+  const res = await fetch(`https://api.purpleair.com/v1/sensors/${sensorIndex}?fields=latitude,longitude`, { headers: { "X-API-Key": apiKey } });
+  if (!res.ok) throw await purpleAirApiError(res);
+  const data = (await res.json()) as PurpleAirSensorResponse;
+  const { latitude, longitude } = data.sensor ?? {};
+  return typeof latitude === "number" && typeof longitude === "number" ? { lat: latitude, lon: longitude } : null;
+}
+
+// Coordinates for a sensor we already know, or fetched if we don't.
+async function coordsFor(sensorIndex: number, apiKey: string, known: { lat: number | null; lon: number | null }) {
+  if (known.lat !== null && known.lon !== null) return { lat: known.lat, lon: known.lon };
+  return fetchSensorCoords(sensorIndex, apiKey);
 }
 
 // Result of a batched fetch for one sensor: its reading, or the error that
@@ -281,9 +329,12 @@ async function fetchReadingWithSensorHealing(
     const reading = prefetched ?? (await fetchSensorReading(location.sensor_index, apiKey));
     return { reading, swappedTo: null };
   } catch (err) {
-    if (!(err instanceof SensorDivergenceError) || err.lat === null || err.lon === null) throw err;
+    if (!(err instanceof SensorUnusableError)) throw err;
 
-    const replacement = await findNearestSensor(err.lat, err.lon, apiKey, location.sensor_index);
+    const coords = await coordsFor(err.sensorIndex, apiKey, err);
+    if (!coords) throw err;
+
+    const replacement = await findNearestSensor(coords.lat, coords.lon, apiKey, location.sensor_index);
     if (!replacement) throw err;
 
     let reading: SensorReading;
@@ -303,7 +354,7 @@ async function fetchReadingWithSensorHealing(
 
     await updateLocationSensor(db, location.id, replacement.sensorIndex);
     console.warn(
-      `Location ${location.slug}: sensor ${location.sensor_index} had diverging A/B channels, switched to nearby sensor ${replacement.sensorIndex} (${replacement.name})`,
+      `Location ${location.slug}: sensor ${location.sensor_index} was unusable (${err.message}), switched to nearby sensor ${replacement.sensorIndex} (${replacement.name})`,
     );
     return { reading, swappedTo: replacement };
   }
@@ -368,7 +419,7 @@ interface PurpleAirSensorsListResponse {
 // sensor, so we don't just find it again).
 export async function findNearestSensor(lat: number, lon: number, apiKey: string, excludeSensorIndex?: number): Promise<NearbySensor | null> {
   const url =
-    `https://api.purpleair.com/v1/sensors?fields=name,latitude,longitude,last_seen,pm2.5_cf_1_a,pm2.5_cf_1_b` +
+    `https://api.purpleair.com/v1/sensors?fields=name,latitude,longitude,last_seen,pm2.5_cf_1_a,pm2.5_cf_1_b,humidity,temperature` +
     `&nwlat=${lat + SEARCH_BOX_DEGREES}&nwlng=${lon - SEARCH_BOX_DEGREES}` +
     `&selat=${lat - SEARCH_BOX_DEGREES}&selng=${lon + SEARCH_BOX_DEGREES}`;
   const res = await fetch(url, { headers: { "X-API-Key": apiKey } });
@@ -394,7 +445,10 @@ export async function findNearestSensor(lat: number, lon: number, apiKey: string
     // Single-channel sensors report one of these as null in the list
     // response (and omit it entirely from the per-sensor endpoint) - skip
     // them, since fetchSensorReading requires both channels.
+    // A candidate with no humidity/temperature can't produce an AQI either
+    // (strict null check: undefined = field not requested/mocked, not missing).
     if (pm25A === null || pm25B === null || channelsDiverge(pm25A, pm25B)) continue;
+    if (row[col.humidity] === null || row[col.temperature] === null) continue;
 
     const sLat = row[col.latitude] as number;
     const sLon = row[col.longitude] as number;
@@ -494,9 +548,10 @@ export async function checkAndHealFlatline(
   const range = Math.max(...aqis) - Math.min(...aqis);
   if (range > FLATLINE_MAX_AQI_RANGE) return { outcome: "not_flat" };
 
-  if (reading.lat === null || reading.lon === null) return { outcome: "no_coordinates" };
+  const coords = await coordsFor(location.sensor_index, apiKey, reading);
+  if (!coords) return { outcome: "no_coordinates" };
 
-  const peers = await findPeerAqiReadings(reading.lat, reading.lon, apiKey, location.sensor_index);
+  const peers = await findPeerAqiReadings(coords.lat, coords.lon, apiKey, location.sensor_index);
   if (peers.length < MIN_PEER_COUNT_FOR_FLATLINE_CONFIRMATION) return { outcome: "insufficient_peers", peerCount: peers.length };
 
   const peerMedianAqi = median(peers.map((p) => p.aqi));
@@ -581,9 +636,10 @@ export async function checkAndHealErratic(
   const ownRange = Math.max(...aqis) - Math.min(...aqis);
   if (ownRange < ERRATIC_MIN_AQI_RANGE) return { outcome: "not_erratic" };
 
-  if (reading.lat === null || reading.lon === null) return { outcome: "no_coordinates" };
+  const coords = await coordsFor(location.sensor_index, apiKey, reading);
+  if (!coords) return { outcome: "no_coordinates" };
 
-  const peers = await findPeerAqiReadings(reading.lat, reading.lon, apiKey, location.sensor_index);
+  const peers = await findPeerAqiReadings(coords.lat, coords.lon, apiKey, location.sensor_index);
   const candidates = peers.slice(0, MAX_PEERS_TO_CHECK_HISTORY);
 
   const stablePeers: PeerReading[] = [];

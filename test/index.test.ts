@@ -888,3 +888,94 @@ describe("checkPointsBalance", () => {
     expect(telegramSends(fn)).toHaveLength(0);
   });
 });
+
+describe("dead-sensor self-heal", () => {
+  beforeEach(async () => {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM readings_history"),
+      env.DB.prepare("DELETE FROM subscriptions"),
+      env.DB.prepare("DELETE FROM locations"),
+      env.DB.prepare("DELETE FROM app_state"),
+    ]);
+  });
+
+  const now = () => Math.floor(Date.now() / 1000);
+
+  // Batch response where `deadIndex` last reported `ageSec` ago (or with no humidity).
+  function deadBatch(deadIndex: number, opts: { ageSec?: number; humidity?: number | null }) {
+    return new Response(
+      JSON.stringify({
+        fields: ["sensor_index", "pm2.5_cf_1_a", "pm2.5_cf_1_b", "humidity", "temperature", "last_seen"],
+        data: [[deadIndex, 5, 5, opts.humidity === undefined ? 40 : opts.humidity, 20, now() - (opts.ageSec ?? 60)]],
+      }),
+      { status: 200 },
+    );
+  }
+
+  function healFetch(deadIndex: number, opts: { ageSec?: number; humidity?: number | null }, replacements = true) {
+    return vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = urlOf(input);
+      if (url.includes("show_only")) return deadBatch(deadIndex, opts);
+      if (url.includes(`/v1/sensors/${deadIndex}?fields=latitude,longitude`)) {
+        return new Response(JSON.stringify({ sensor: { latitude: 40, longitude: -105 } }), { status: 200 });
+      }
+      if (url.includes("/v1/sensors/900?")) return sensorResponseWithCoords(10);
+      if (url.includes("/v1/sensors?")) {
+        return new Response(
+          JSON.stringify({
+            fields: ["sensor_index", "name", "latitude", "longitude", "last_seen", "pm2.5_cf_1_a", "pm2.5_cf_1_b", "humidity", "temperature"],
+            data: replacements ? [[900, "Replacement", 40.001, -105.001, now(), 10, 12, 40, 20]] : [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+  }
+
+  it("swaps a sensor that has been offline for hours to a healthy neighbor, using on-demand coordinates", async () => {
+    const loc = await makeLocation("dead-offline-co", 0, null);
+    vi.stubGlobal("fetch", healFetch(loc.sensor_index, { ageSec: 5 * 3600 }));
+
+    await pollLocations(testEnv({ ADMIN_CHAT_ID: "999" }));
+
+    const updated = await getLocationBySlug(env.DB, "dead-offline-co");
+    expect(updated?.sensor_index).toBe(900);
+    expect(updated?.last_aqi).not.toBeNull();
+  });
+
+  it("swaps a sensor that reports no humidity", async () => {
+    const loc = await makeLocation("dead-nohumidity-co", 0, null);
+    vi.stubGlobal("fetch", healFetch(loc.sensor_index, { humidity: null }));
+
+    await pollLocations(testEnv());
+
+    expect((await getLocationBySlug(env.DB, "dead-nohumidity-co"))?.sensor_index).toBe(900);
+  });
+
+  it("does NOT swap for a short blip (stale over 1h but under 3h)", async () => {
+    const loc = await makeLocation("dead-blip-co", 0, null);
+    const fn = healFetch(loc.sensor_index, { ageSec: 2 * 3600 });
+    vi.stubGlobal("fetch", fn);
+
+    await pollLocations(testEnv());
+
+    expect((await getLocationBySlug(env.DB, "dead-blip-co"))?.sensor_index).toBe(loc.sensor_index);
+    expect(fn.mock.calls.some(([input]: any[]) => urlOf(input).includes("fields=latitude,longitude"))).toBe(false);
+  });
+
+  it("DMs the admin once a day per location when no replacement exists", async () => {
+    const loc = await makeLocation("dead-noreplacement-co", 0, null);
+    const fn = healFetch(loc.sensor_index, { ageSec: 5 * 3600 }, false);
+    vi.stubGlobal("fetch", fn);
+
+    await pollLocations(testEnv({ ADMIN_CHAT_ID: "999" }));
+    await pollLocations(testEnv({ ADMIN_CHAT_ID: "999" }));
+
+    const sends = telegramSends(fn);
+    expect(sends).toHaveLength(1);
+    expect(sends[0].text).toContain("dead-noreplacement-co");
+    expect(sends[0].text).toContain("stale");
+    expect((await getLocationBySlug(env.DB, "dead-noreplacement-co"))?.sensor_index).toBe(loc.sensor_index);
+  });
+});

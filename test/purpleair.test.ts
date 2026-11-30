@@ -473,12 +473,14 @@ describe("checkAndHealFlatline", () => {
   it("returns no_coordinates and skips the peer search when the reading has no lat/lon", async () => {
     const location = await makeTestLocation("pa-flat-nocoords-co");
     await seedFlatHistory(location.id, 50, 12);
-    const fetchMock = vi.fn();
+    // Coordinates are looked up on demand; the sensor reports none either.
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ sensor: {} }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
 
     const result = await checkAndHealFlatline(env.DB, location, "key", flatReading({ lat: null, lon: null }));
     expect(result.outcome).toBe("no_coordinates");
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1); // just the coords lookup - no peer search
+    expect(String(fetchMock.mock.calls[0][0])).toContain("fields=latitude,longitude");
   });
 
   it("does NOT confirm (or swap) when fewer than 3 healthy peers are found nearby", async () => {
@@ -632,12 +634,14 @@ describe("checkAndHealErratic", () => {
   it("returns no_coordinates and skips the peer search when the reading has no lat/lon", async () => {
     const location = await makeTestLocation("pa-erratic-nocoords-co");
     await seedErraticHistory(location.id);
-    const fetchMock = vi.fn();
+    // Coordinates are looked up on demand; the sensor reports none either.
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ sensor: {} }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
 
     const result = await checkAndHealErratic(env.DB, location, "key", flatReading({ lat: null, lon: null }));
     expect(result.outcome).toBe("no_coordinates");
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1); // just the coords lookup - no peer search
+    expect(String(fetchMock.mock.calls[0][0])).toContain("fields=latitude,longitude");
   });
 
   it("confirms and swaps to the nearest peer when 3+ peers' own history stayed stable over the same window", async () => {
