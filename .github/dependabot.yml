@@ -1,0 +1,30 @@
+# Weekly, low-noise Dependabot updates: minor+patch grouped per ecosystem,
+# new releases wait 3 days (cooldown) before being proposed.
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 3
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # Vitest 5+ is deferred: @cloudflare/vitest-pool-workers has not moved past Vitest 4.
+      - dependency-name: "vitest"
+        versions:
+          - ">=5"
+      # @types/node stays on 24.x to match the Node 24 runtime.
+      - dependency-name: "@types/node"
+        versions:
+          - ">=25"
