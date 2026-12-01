@@ -3,6 +3,9 @@
   "private": true,
   "version": "1.2.1",
   "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "scripts": {
     "prepare": "bash scripts/install-git-hooks.sh",
     "dev": "wrangler dev",
