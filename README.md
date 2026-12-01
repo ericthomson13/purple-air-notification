@@ -497,6 +497,13 @@ wrangler.jsonc  Worker + cron trigger + D1 binding config
       trigger the same checks on demand, no code changes needed per report.
 - [x] Per-user configurable alert thresholds (`/threshold`), a `/settings`
       readout, and opt-out operator announcements (`/updates`, `/announce`)
+- [ ] Peer-consistency self-heal: swap a sensor whose rolling median stays
+      several times higher (or lower) than nearby outdoor sensors, even when
+      its A/B channels agree. Motivated by Leadville's `East 4th` (242389),
+      which was healthy by every current check but ran ~3-6x above neighbors
+      from a hyperlocal source and produced a false 150 alert. Reuse the
+      1.1.1 neighbor cross-check. Needs a history window and a hysteresis
+      so a real regional event (smoke) is not mistaken for a bad sensor.
 - [ ] Multi-sensor averaging per location (reduce reliance on a single sensor going offline/miscalibrated)
 - [ ] Web dashboard for browsing historical AQI per location
 - [ ] Broadcast a release's [CHANGELOG.md](./CHANGELOG.md) entry to every
