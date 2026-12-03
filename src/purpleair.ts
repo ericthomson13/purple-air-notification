@@ -1,5 +1,13 @@
 import { calcAqi, levelIndexForAqi } from "./aqi";
-import { getPastReading, getRecentReadings, insertReadingHistory, updateLocationReading, updateLocationSensor } from "./db";
+import {
+  getAppState,
+  getPastReading,
+  getRecentReadings,
+  insertReadingHistory,
+  setAppState,
+  updateLocationReading,
+  updateLocationSensor,
+} from "./db";
 import type { LocationRow } from "./types";
 
 // How far back to look for a "was X ~Nm ago" comparison point.
@@ -557,8 +565,33 @@ export async function findPeerAqiReadings(lat: number, lon: number, apiKey: stri
   return peers.sort((a, b) => a.distanceDegrees - b.distanceDegrees);
 }
 
+// The flatline/erratic peer comparisons are by far the most expensive calls we
+// make (every outdoor sensor in the search box, plus history for erratic), and
+// the condition that triggers them - e.g. a flat AQI on a calm clean day -
+// usually persists for hours. Run each at most once per day per location and
+// sensor, whatever the verdict.
+export const PEER_CHECK_COOLDOWN_MIN = 24 * 60;
+
+export interface HealCheckOptions {
+  // Skip the cooldown - for an explicit, rate-limited user report.
+  force?: boolean;
+}
+
+// Records that a peer comparison is about to run, or returns false if one ran
+// too recently. Recorded before the API calls so a failing call (e.g. out of
+// points) isn't retried every poll either.
+async function claimPeerCheck(db: D1Database, kind: "flatline" | "erratic", location: LocationRow, options: HealCheckOptions) {
+  const key = `peer_check:${kind}:${location.id}:${location.sensor_index}`;
+  if (!options.force) {
+    const last = await getAppState(db, key);
+    if (last && last.ageMinutes < PEER_CHECK_COOLDOWN_MIN) return false;
+  }
+  await setAppState(db, key, new Date().toISOString());
+  return true;
+}
+
 export type FlatlineCheckResult =
-  | { outcome: "insufficient_history" | "not_flat" | "no_coordinates" }
+  | { outcome: "insufficient_history" | "not_flat" | "cooling_down" | "no_coordinates" }
   | { outcome: "insufficient_peers"; peerCount: number }
   | { outcome: "peers_agree"; peerMedianAqi: number; peerCount: number }
   | { outcome: "confirmed"; swappedTo: PeerReading; peerMedianAqi: number; peerCount: number; range: number };
@@ -582,6 +615,7 @@ export async function checkAndHealFlatline(
   location: LocationRow,
   apiKey: string,
   reading: SensorReading,
+  options: HealCheckOptions = {},
 ): Promise<FlatlineCheckResult> {
   const { results: recent } = await getRecentReadings(db, location.id, FLATLINE_LOOKBACK_ROWS);
   if (recent.length < MIN_HISTORY_ROWS_FOR_FLATLINE_CHECK) return { outcome: "insufficient_history" };
@@ -589,6 +623,7 @@ export async function checkAndHealFlatline(
   const aqis = recent.map((r) => r.aqi);
   const range = Math.max(...aqis) - Math.min(...aqis);
   if (range > FLATLINE_MAX_AQI_RANGE) return { outcome: "not_flat" };
+  if (!(await claimPeerCheck(db, "flatline", location, options))) return { outcome: "cooling_down" };
 
   const coords = await coordsFor(location.sensor_index, apiKey, reading);
   if (!coords) return { outcome: "no_coordinates" };
@@ -652,7 +687,7 @@ async function fetchSensorHistory(sensorIndex: number, apiKey: string, lookbackS
 }
 
 export type ErraticCheckResult =
-  | { outcome: "insufficient_history" | "not_erratic" | "no_coordinates" }
+  | { outcome: "insufficient_history" | "not_erratic" | "cooling_down" | "no_coordinates" }
   | { outcome: "insufficient_stable_peers"; stablePeerCount: number; checkedPeerCount: number }
   | { outcome: "confirmed"; swappedTo: PeerReading; ownRange: number; stablePeerCount: number };
 
@@ -670,6 +705,7 @@ export async function checkAndHealErratic(
   location: LocationRow,
   apiKey: string,
   reading: SensorReading,
+  options: HealCheckOptions = {},
 ): Promise<ErraticCheckResult> {
   const { results: recent } = await getRecentReadings(db, location.id, ERRATIC_LOOKBACK_ROWS);
   if (recent.length < MIN_HISTORY_ROWS_FOR_ERRATIC_CHECK) return { outcome: "insufficient_history" };
@@ -677,6 +713,7 @@ export async function checkAndHealErratic(
   const aqis = recent.map((r) => r.aqi);
   const ownRange = Math.max(...aqis) - Math.min(...aqis);
   if (ownRange < ERRATIC_MIN_AQI_RANGE) return { outcome: "not_erratic" };
+  if (!(await claimPeerCheck(db, "erratic", location, options))) return { outcome: "cooling_down" };
 
   const coords = await coordsFor(location.sensor_index, apiKey, reading);
   if (!coords) return { outcome: "no_coordinates" };

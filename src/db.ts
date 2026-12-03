@@ -102,9 +102,17 @@ export function getPastReading(db: D1Database, locationId: number, minutesAgo: n
 
 // Most recent `limit` readings for a location, newest first - used by the
 // flatline check (see checkAndHealFlatline) to look at recent AQI variance.
+// Only readings taken since the location's last sensor swap: the self-heal
+// checks judge the current sensor, and the previous one's readings would
+// otherwise condemn its replacement (seen as repeat swaps every few hours).
 export function getRecentReadings(db: D1Database, locationId: number, limit: number) {
   return db
-    .prepare(`SELECT aqi, checked_at FROM readings_history WHERE location_id = ? ORDER BY checked_at DESC LIMIT ?`)
+    .prepare(
+      `SELECT aqi, checked_at FROM readings_history
+       WHERE location_id = ?1
+         AND checked_at > COALESCE((SELECT MAX(created_at) FROM sensor_swaps WHERE location_id = ?1), '')
+       ORDER BY checked_at DESC LIMIT ?2`,
+    )
     .bind(locationId, limit)
     .all<PastReading>();
 }

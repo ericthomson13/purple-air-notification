@@ -1,7 +1,7 @@
 import { env } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { calcAqi } from "../src/aqi";
-import { addLocation, getLocationBySlug, insertReadingHistory } from "../src/db";
+import { addLocation, getLocationBySlug, insertReadingHistory, updateLocationSensor } from "../src/db";
 import {
   checkAndHealErratic,
   checkAndHealFlatline,
@@ -543,6 +543,57 @@ describe("checkAndHealFlatline", () => {
     }
     const updated = await getLocationBySlug(env.DB, "pa-flat-confirmed-co");
     expect(updated?.sensor_index).toBe(2);
+  });
+});
+
+describe("self-heal peer check cost limits", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const agreeingPeers = () =>
+    peerListResponse([2, 3, 4].map((sensorIndex) => ({ sensorIndex, name: `P${sensorIndex}`, lat: 40.001, lon: -105.001, pm25A: 5, pm25B: 5 })));
+
+  async function flatLocation(slug: string) {
+    const location = await makeTestLocation(slug);
+    for (let i = 0; i < 12; i++) await insertReadingHistory(env.DB, location.id, 20, 0);
+    return location;
+  }
+
+  it("does not repeat the peer search on the next poll after a check that changed nothing", async () => {
+    const location = await flatLocation("pa-cooldown-co");
+    const fetchMock = vi.fn(async () => agreeingPeers());
+    vi.stubGlobal("fetch", fetchMock);
+    const reading = flatReading({ aqi: 20 });
+
+    expect((await checkAndHealFlatline(env.DB, location, "key", reading)).outcome).toBe("peers_agree");
+    expect((await checkAndHealFlatline(env.DB, location, "key", reading)).outcome).toBe("cooling_down");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks again after 24 hours, or immediately when forced", async () => {
+    const location = await flatLocation("pa-cooldown-expiry-co");
+    const fetchMock = vi.fn(async () => agreeingPeers());
+    vi.stubGlobal("fetch", fetchMock);
+    const reading = flatReading({ aqi: 20 });
+
+    await checkAndHealFlatline(env.DB, location, "key", reading);
+    await checkAndHealFlatline(env.DB, location, "key", reading, { force: true });
+    await env.DB.prepare("UPDATE app_state SET updated_at = datetime('now', '-25 hours')").run();
+    await checkAndHealFlatline(env.DB, location, "key", reading);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("ignores readings from before the last sensor swap", async () => {
+    const location = await makeTestLocation("pa-since-swap-co");
+    for (let i = 0; i < 12; i++) await insertReadingHistory(env.DB, location.id, i % 2 === 0 ? 10 : 150, 0);
+    await env.DB.prepare("UPDATE readings_history SET checked_at = datetime('now', '-1 hour') WHERE location_id = ?").bind(location.id).run();
+    await updateLocationSensor(env.DB, location.id, 99, "erratic");
+    await env.DB.prepare("UPDATE sensor_swaps SET created_at = datetime('now', '-30 minutes') WHERE location_id = ?").bind(location.id).run();
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await checkAndHealErratic(env.DB, location, "key", flatReading());
+    expect(result.outcome).toBe("insufficient_history");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

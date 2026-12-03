@@ -596,7 +596,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate, env: Env): Pr
           resolution = `divergence self-heal: switched sensor ${location.sensor_index} -> ${swappedTo.sensorIndex} (${swappedTo.name})`;
           reply = `Thanks for flagging it — you were right, ${location.name}'s old sensor was reporting inconsistent data. We've switched it to a nearby healthy sensor ("${swappedTo.name}"). No further action needed.`;
         } else {
-          const flatline = await checkAndHealFlatline(env.DB, location, env.PURPLEAIR_API_KEY, reading);
+          const flatline = await checkAndHealFlatline(env.DB, location, env.PURPLEAIR_API_KEY, reading, { force: true });
           if (flatline.outcome === "confirmed") {
             status = "auto_resolved";
             resolution = `flatline self-heal: switched sensor ${location.sensor_index} -> ${flatline.swappedTo.sensorIndex} (${flatline.swappedTo.name}), peer median ${flatline.peerMedianAqi} over ${flatline.peerCount} peers`;
@@ -606,7 +606,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate, env: Env): Pr
             // peers'), not a single live snapshot - so a sensor that's
             // erratic but happens to read calm at this exact moment can't
             // slip through as a false "all clear".
-            const erratic = await checkAndHealErratic(env.DB, location, env.PURPLEAIR_API_KEY, reading);
+            const erratic = await checkAndHealErratic(env.DB, location, env.PURPLEAIR_API_KEY, reading, { force: true });
             if (erratic.outcome === "confirmed") {
               status = "auto_resolved";
               resolution = `erratic self-heal: switched sensor ${location.sensor_index} -> ${erratic.swappedTo.sensorIndex} (${erratic.swappedTo.name}), own AQI range ${erratic.ownRange} vs ${erratic.stablePeerCount} stable peers`;

@@ -5,6 +5,18 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions correspond to `package.json`'s version, bumped via `npm version`
 (see "Versioning & deploy notifications" in the README).
 
+## [1.2.2] - 2026-12-03
+
+### Fixed
+
+- Runaway PurpleAir points use (~100,000/day): a location with a flat AQI (a
+  calm, clean day) re-ran the nearby-sensor comparison on every poll. The
+  flatline and erratic comparisons now run at most once per 24 hours per
+  location and sensor (`/reportissue` still checks immediately).
+- Repeat sensor swaps: the flatline/erratic checks counted readings from the
+  previous sensor, which could condemn its replacement. They now only look at
+  readings since the last swap.
+
 ## [1.2.1] - 2026-11-30
 
 ### Changed
