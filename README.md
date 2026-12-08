@@ -504,6 +504,21 @@ wrangler.jsonc  Worker + cron trigger + D1 binding config
       from a hyperlocal source and produced a false 150 alert. Reuse the
       1.1.1 neighbor cross-check. Needs a history window and a hysteresis
       so a real regional event (smoke) is not mistaken for a bad sensor.
+- [ ] *(Backlog, review every 1-2 months - next around Feb 2027)* Limit the
+      replacement search for a broken sensor with no usable neighbor. Today,
+      when a location's sensor is unusable (diverging A/B channels, offline,
+      missing fields) and `findNearestSensor` finds nothing suitable, every
+      poll repeats the same bounding-box search (up to ~1,000+ points in a
+      dense area like Louisville, a few dozen in a rural one). It only costs
+      anything while a location is stuck in that state; none has been since
+      1.2.2. Plan: on a failed search, record `replacement_search:<location>:<sensor>`
+      in `app_state` and skip the search for ~6h (shorter than the 24h peer
+      checks, since a neighbor coming online should be picked up the same day),
+      while still alerting the admin on the existing daily cooldown. Act when
+      either (a) the weekly digest's burn rate climbs well above ~5k/day with
+      no swaps to explain it, or (b) a location sits in the unusable state for
+      more than a day. At each review: check the digest's burn/runway and the
+      swap log for locations that keep churning (Frisco swapped twice in a week).
 - [ ] Multi-sensor averaging per location (reduce reliance on a single sensor going offline/miscalibrated)
 - [ ] Web dashboard for browsing historical AQI per location
 - [ ] Broadcast a release's [CHANGELOG.md](./CHANGELOG.md) entry to every
